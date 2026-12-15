@@ -1,0 +1,33 @@
+# macos
+.DS_Store
+
+# ide
+.idea/
+.vscode/
+*.iml
+
+# android
+.gradle/
+.kotlin/
+**/build/
+local.properties
+captures/
+*.apk
+*.aab
+
+# signing credentials
+*.jks
+*.keystore
+keystore.properties
+
+# swift
+.build/
+.swiftpm/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+
+# environment and secrets
+.env
+.env.*
+!.env.example
