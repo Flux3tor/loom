@@ -19,6 +19,7 @@ final class loomViewModel: ObservableObject {
 
 struct loomMenuView: View {
     @StateObject private var model = loomViewModel()
+    @StateObject private var discovery = DiscoveryService()
 
     private let background = Color(
         red: 0.063,
@@ -50,6 +51,9 @@ struct loomMenuView: View {
         .frame(width: 340)
         .background(background)
         .preferredColorScheme(.dark)
+        .onAppear {
+            discovery.start()
+        }
         .popover(isPresented: $model.showPairing) {
             pairingView
         }
@@ -190,7 +194,7 @@ struct loomMenuView: View {
                 .fill(Color.gray)
                 .frame(width: 6, height: 6)
             
-            Text("Disconnected")
+            Text(discovery.status)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
 
@@ -216,7 +220,7 @@ struct loomMenuView: View {
             Text("Pair a device")
                 .font(.headline)
             
-            Text("Device discovery is coming soon.")
+            Text(discovery.isAdvertising ? "Visible on your local network" : discovery.status)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 

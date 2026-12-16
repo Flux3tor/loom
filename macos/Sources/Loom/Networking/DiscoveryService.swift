@@ -1,0 +1,94 @@
+import Foundation
+import Network
+import Combine
+
+@MainActor
+final class DiscoveryService: ObservableObject {
+    @Published private(set) var isAdvertising = false
+    @Published private(set) var status = "Stopped"
+    @Published private(set) var port: UInt16?
+
+    private var listener: NWListener?
+    private let queue = DispatchQueue(
+        label: "xyz.flux3tor.loom.discovery"
+    )
+
+    func start() {
+        guard listener == nil else { return }
+
+        do {
+            let listener = try NWListener(
+                using: .tcp,
+                on: .any
+            )
+
+            let deviceName = Host.current().localizedName
+                ?? "Mac"
+
+            listener.service = NWListener.Service(
+                name: deviceName,
+                type: "_loom._tcp"
+            )
+
+            listener.stateUpdateHandler = { [weak self] state in
+                Task { @MainActor in
+                    guard let self else { return }
+
+                    switch state {
+                    case .setup:
+                        self.status = "Setting up"
+
+                    case .ready:
+                        self.isAdvertising = true
+                        self.port = self.listener?.port?.rawValue
+                        self.status = "Discoverable"
+
+                        print("[loom] Advertising _loom._tcp")
+                        print("[loom] Port: \(self.port ?? 0)")
+
+                    case .waiting(let error):
+                        self.isAdvertising = false
+                        self.status = "Waiting"
+                        print("[loom] Waiting: \(error)")
+
+                    case .failed(let error):
+                        self.status = "Failed"
+                        self.isAdvertising = false
+                        self.port = nil
+                        self.listener?.cancel()
+                        self.listener = nil
+                        print("[loom] Discovery failed: \(error)")
+
+                    case .cancelled:
+                        self.isAdvertising = false
+                        self.port = nil
+                        self.status = "Stopped"
+
+                    @unknown default:
+                        self.status = "Unknown"
+                    }
+                }
+            }
+
+            listener.newConnectionHandler = { connection in
+                print("[loom] Incoming connection")
+                connection.cancel()
+            }
+
+            self.listener = listener
+            listener.start(queue: queue)
+
+        } catch {
+            status = "Failed"
+            print("[loom] Listener error: \(error)")
+        }
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+        isAdvertising = false
+        port = nil
+        status = "Stopped"
+    }
+}
