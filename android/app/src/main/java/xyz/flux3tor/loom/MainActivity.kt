@@ -1,6 +1,7 @@
 package xyz.flux3tor.loom
 
 import android.os.Bundle
+import xyz.flux3tor.loom.ui.components.PairingDialog
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -103,22 +104,8 @@ fun LoomApp() {
     }
 
     if (showPairing) {
-        AlertDialog(
-            onDismissRequest = { showPairing = false },
-            title = { Text("Pair a device") },
-            text = {
-                Text(
-                    "Device discovery will be available once " +
-                            "the macOS companion app is connected."
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = { showPairing = false }
-                ) {
-                    Text("Close")
-                }
-            }
+        PairingDialog(
+            onDismiss = { showPairing = false }
         )
     }
 }

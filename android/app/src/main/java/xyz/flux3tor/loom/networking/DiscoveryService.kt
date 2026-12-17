@@ -1,0 +1,370 @@
+package xyz.flux3tor.loom.networking
+
+import android.content.Context
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import xyz.flux3tor.loom.models.Device
+
+class DiscoveryService(context: Context) {
+
+    companion object {
+        private const val TAG = "loom.discovery"
+        private const val SERVICE_TYPE = "_loom._tcp."
+    }
+
+    private val appContext = context.applicationContext
+
+    private val nsdManager =
+        appContext.getSystemService(
+            Context.NSD_SERVICE
+        ) as NsdManager
+
+    private val handler = Handler(Looper.getMainLooper())
+
+    private val _devices =
+        MutableStateFlow<List<Device>>(emptyList())
+
+    val devices = _devices.asStateFlow()
+
+    private val _status = MutableStateFlow("Idle")
+    val status = _status.asStateFlow()
+
+    private var listener: NsdManager.DiscoveryListener? = null
+
+    private val callbacks =
+        mutableMapOf<String, NsdManager.ServiceInfoCallback>()
+
+    private val pendingServices = ArrayDeque<NsdServiceInfo>()
+    private var resolving = false
+
+    fun start() {
+        if (listener != null) return
+
+        _devices.value = emptyList()
+        _status.value = "Starting discovery..."
+
+        val discoveryListener =
+            object : NsdManager.DiscoveryListener {
+
+                override fun onDiscoveryStarted(
+                    serviceType: String
+                ) {
+                    handler.post {
+                        if (listener === this) {
+                            _status.value = "Searching for devices..."
+                        }
+                    }
+
+                    Log.d(TAG, "Discovery started")
+                }
+
+                override fun onServiceFound(
+                    service: NsdServiceInfo
+                ) {
+                    handler.post {
+                        if (listener !== this) return@post
+
+                        Log.d(TAG, "Found: ${service.serviceName}")
+
+                        updateDevice(
+                            Device(
+                                name = service.serviceName,
+                                serviceType = service.serviceType
+                            )
+                        )
+
+                        resolve(service)
+                    }
+                }
+
+                override fun onServiceLost(
+                    service: NsdServiceInfo
+                ) {
+                    handler.post {
+                        if (listener !== this) return@post
+
+                        removeDevice(service.serviceName)
+                    }
+                }
+
+                override fun onDiscoveryStopped(
+                    serviceType: String
+                ) {
+                    handler.post {
+                        if (listener === this) {
+                            listener = null
+                            _status.value = "Discovery stopped"
+                        }
+                    }
+                }
+
+                override fun onStartDiscoveryFailed(
+                    serviceType: String,
+                    errorCode: Int
+                ) {
+                    handler.post {
+                        if (listener === this) {
+                            listener = null
+                            _status.value =
+                                "Discovery failed ($errorCode)"
+                        }
+                    }
+                }
+
+                override fun onStopDiscoveryFailed(
+                    serviceType: String,
+                    errorCode: Int
+                ) {
+                    Log.e(TAG, "Stop failed: $errorCode")
+                }
+            }
+
+        listener = discoveryListener
+
+        try {
+            nsdManager.discoverServices(
+                SERVICE_TYPE,
+                NsdManager.PROTOCOL_DNS_SD,
+                discoveryListener
+            )
+        } catch (e: Exception) {
+            listener = null
+            _status.value =
+                e.message ?: "Discovery unavailable"
+
+            Log.e(TAG, "Discovery error", e)
+        }
+    }
+
+    private fun resolve(service: NsdServiceInfo) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            resolveModern(service)
+        } else {
+            pendingServices.addLast(service)
+            resolveNext()
+        }
+    }
+
+    @android.annotation.TargetApi(34)
+    private fun resolveModern(service: NsdServiceInfo) {
+        val name = service.serviceName
+
+        if (callbacks.containsKey(name)) return
+
+        val callback =
+            object : NsdManager.ServiceInfoCallback {
+
+                override fun onServiceInfoCallbackRegistrationFailed(
+                    errorCode: Int
+                ) {
+                    if (callbacks[name] !== this) return
+
+                    callbacks.remove(name)
+
+                    Log.e(
+                        TAG,
+                        "Resolution failed: $name ($errorCode)"
+                    )
+                }
+
+                override fun onServiceUpdated(
+                    serviceInfo: NsdServiceInfo
+                ) {
+                    if (callbacks[name] !== this) return
+
+                    val addresses = serviceInfo.hostAddresses
+                        .mapNotNull { it.hostAddress }
+                        .distinct()
+
+                    val device = Device(
+                        name = serviceInfo.serviceName,
+                        serviceType = serviceInfo.serviceType,
+                        addresses = addresses,
+                        port = serviceInfo.port
+                    )
+
+                    updateDevice(device)
+
+                    Log.d(
+                        TAG,
+                        "Resolved: ${device.name} " +
+                                "${device.addresses}:${device.port}"
+                    )
+                }
+
+                override fun onServiceLost() {
+                    if (callbacks[name] !== this) return
+
+                    removeDevice(name)
+                }
+
+                override fun onServiceInfoCallbackUnregistered() {
+                    if (callbacks[name] === this) {
+                        callbacks.remove(name)
+                    }
+                }
+            }
+
+        callbacks[name] = callback
+
+        try {
+            nsdManager.registerServiceInfoCallback(
+                service,
+                appContext.mainExecutor,
+                callback
+            )
+        } catch (e: Exception) {
+            callbacks.remove(name)
+            Log.e(TAG, "Resolution error", e)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolveNext() {
+        if (resolving || pendingServices.isEmpty()) return
+        val activeListener = listener ?: return
+
+        val service = pendingServices.removeFirst()
+        resolving = true
+
+        try {
+            nsdManager.resolveService(
+                service,
+                object : NsdManager.ResolveListener {
+
+                    override fun onResolveFailed(
+                        serviceInfo: NsdServiceInfo,
+                        errorCode: Int
+                    ) {
+                        handler.post {
+                            resolving = false
+
+                            Log.e(
+                                TAG,
+                                "Resolution failed ($errorCode)"
+                            )
+
+                            resolveNext()
+                        }
+                    }
+
+                    override fun onServiceResolved(
+                        serviceInfo: NsdServiceInfo
+                    ) {
+                        handler.post {
+                            resolving = false
+
+                            if (
+                                listener === activeListener &&
+                                _devices.value.any {
+                                    it.name == serviceInfo.serviceName
+                                }
+                            ) {
+                                val device = Device(
+                                    name = serviceInfo.serviceName,
+                                    serviceType = serviceInfo.serviceType,
+                                    addresses = listOfNotNull(
+                                        serviceInfo.host?.hostAddress
+                                    ),
+                                    port = serviceInfo.port
+                                )
+
+                                updateDevice(device)
+
+                                Log.d(
+                                    TAG,
+                                    "Resolved: ${device.name} " +
+                                            "${device.addresses}:${device.port}"
+                                )
+                            }
+
+                            resolveNext()
+                        }
+                    }
+                }
+            )
+        } catch (e: Exception) {
+            resolving = false
+            Log.e(TAG, "Resolution error", e)
+            resolveNext()
+        }
+    }
+
+    private fun updateDevice(device: Device) {
+        val existing = _devices.value.find {
+            it.name == device.name
+        }
+
+        if (existing?.isResolved == true && !device.isResolved) {
+            return
+        }
+
+        _devices.value =
+            (_devices.value.filterNot {
+                it.name == device.name
+            } + device).sortedBy { it.name }
+
+        _status.value = "Nearby devices"
+    }
+
+    private fun removeDevice(name: String) {
+        _devices.value = _devices.value.filterNot {
+            it.name == name
+        }
+
+        pendingServices.removeAll {
+            it.serviceName == name
+        }
+
+        if (Build.VERSION.SDK_INT >= 34) {
+            callbacks.remove(name)?.let { callback ->
+                try {
+                    nsdManager.unregisterServiceInfoCallback(callback)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Unregister error", e)
+                }
+            }
+        }
+
+        if (_devices.value.isEmpty()) {
+            _status.value = "Searching for devices..."
+        }
+    }
+
+    fun stop() {
+        val current = listener
+        listener = null
+
+        if (current != null) {
+            try {
+                nsdManager.stopServiceDiscovery(current)
+            } catch (e: Exception) {
+                Log.e(TAG, "Stop error", e)
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= 34) {
+            val registered = callbacks.values.toList()
+            callbacks.clear()
+
+            registered.forEach { callback ->
+                try {
+                    nsdManager.unregisterServiceInfoCallback(callback)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Unregister error", e)
+                }
+            }
+        }
+
+        pendingServices.clear()
+
+        _devices.value = emptyList()
+        _status.value = "Idle"
+    }
+}
