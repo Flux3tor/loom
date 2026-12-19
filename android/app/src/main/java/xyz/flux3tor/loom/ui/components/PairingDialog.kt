@@ -1,10 +1,7 @@
 package xyz.flux3tor.loom.ui.components
 
-import android.content.pm.PackageManager
-import android.os.Build
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -13,104 +10,135 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
+import kotlinx.coroutines.launch
+import xyz.flux3tor.loom.networking.ConnectionManager
 import xyz.flux3tor.loom.networking.DiscoveryService
 
 @Composable
 fun PairingDialog(onDismiss: () -> Unit) {
 
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     val discovery = remember {
         DiscoveryService(context)
     }
 
+    val connectionManager = remember {
+        ConnectionManager()
+    }
+
     val devices by discovery.devices.collectAsState()
     val status by discovery.status.collectAsState()
 
-    val permission = "android.permission.ACCESS_LOCAL_NETWORK"
-
-    var permissionDenied by remember {
+    var connecting by remember {
         mutableStateOf(false)
     }
 
-    val permissionLauncher =
-        rememberLauncherForActivityResult(
-            ActivityResultContracts.RequestPermission()
-        ) { granted ->
-            permissionDenied = !granted
-
-            if (granted) {
-                discovery.start()
-            }
-        }
-
-    LaunchedEffect(Unit) {
-        if (
-            Build.VERSION.SDK_INT >= 37 &&
-            ContextCompat.checkSelfPermission(
-                context,
-                permission
-            ) != PackageManager.PERMISSION_GRANTED
-        ) {
-            permissionLauncher.launch(permission)
-        } else {
-            discovery.start()
-        }
+    var connectingDevice by remember {
+        mutableStateOf<String?>(null)
     }
 
-    DisposableEffect(Unit) {
+    var connectionMessage by remember {
+        mutableStateOf<String?>(null)
+    }
+
+    var connectionSuccess by remember {
+        mutableStateOf<Boolean?>(null)
+    }
+
+    LaunchedEffect(discovery) {
+        discovery.start()
+    }
+
+    DisposableEffect(discovery) {
         onDispose {
             discovery.stop()
         }
     }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            if (!connecting) onDismiss()
+        },
         containerColor = Color(0xFF1C1C1C),
-
         title = {
             Text("Pair a device")
         },
-
         text = {
             Column(
-                verticalArrangement =
-                    Arrangement.spacedBy(14.dp)
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
 
                 Text(
-                    text = if (permissionDenied) {
-                        "Local network access is required."
-                    } else {
-                        status
-                    },
-                    color = Color(0xFF909090),
-                    fontSize = 13.sp
+                    text = status,
+                    fontSize = 13.sp,
+                    color = Color(0xFF909090)
                 )
 
-                if (permissionDenied) {
-                    TextButton(
-                        onClick = {
-                            permissionLauncher.launch(permission)
-                        }
-                    ) {
-                        Text("Grant permission")
+                connectionMessage?.let { message ->
+
+                    val messageColor = when (connectionSuccess) {
+                        true -> Color(0xFF4ADE80)
+                        false -> Color(0xFFF87171)
+                        null -> Color(0xFFF5F5F5)
                     }
-                } else if (devices.isEmpty()) {
+
                     Row(
-                        verticalAlignment =
-                            Alignment.CenterVertically,
-                        horizontalArrangement =
-                            Arrangement.spacedBy(12.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(
+                                messageColor.copy(alpha = 0.08f),
+                                RoundedCornerShape(12.dp)
+                            )
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        if (status.startsWith("Searching") ||
-                            status.startsWith("Starting")) {
+
+                        if (connecting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = messageColor
+                            )
+                        } else {
+                            Text(
+                                text = if (connectionSuccess == true) {
+                                    "✓"
+                                } else {
+                                    "!"
+                                },
+                                color = messageColor,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+
+                        Text(
+                            text = message,
+                            color = messageColor,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+
+                if (devices.isEmpty()) {
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+
+                        if (
+                            status.startsWith("Searching") ||
+                            status.startsWith("Starting")
+                        ) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(18.dp),
                                 strokeWidth = 2.dp
@@ -118,65 +146,121 @@ fun PairingDialog(onDismiss: () -> Unit) {
                         }
 
                         Text(
-                            "Make sure loom is running on your Mac.",
+                            text = "Make sure loom is running on your Mac. Close and try again if no device was selected.",
                             fontSize = 12.sp
                         )
                     }
+
                 } else {
+
                     LazyColumn(
                         modifier = Modifier.heightIn(max = 280.dp),
-                        verticalArrangement =
-                            Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+
                         items(devices, key = { it.name }) { device ->
+
+                            val isConnecting =
+                                connecting && connectingDevice == device.name
 
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .background(
-                                        Color(0xFF292929),
-                                        RoundedCornerShape(12.dp)
-                                    )
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0xFF292929))
+                                    .clickable(
+                                        enabled = device.isResolved && !connecting
+                                    ) {
+                                        connecting = true
+                                        connectingDevice = device.name
+                                        connectionSuccess = null
+
+                                        connectionMessage =
+                                            "Connecting to ${device.name}..."
+
+                                        scope.launch {
+                                            try {
+                                                connectionManager.ping(device).fold(
+                                                    onSuccess = { latency ->
+                                                        connectionSuccess = true
+                                                        connectionMessage =
+                                                            "Connection verified (${latency}ms)"
+                                                    },
+                                                    onFailure = { error ->
+                                                        connectionSuccess = false
+                                                        connectionMessage =
+                                                            "Connection failed: ${error.message ?: "Unknown error"}"
+                                                    }
+                                                )
+                                            } finally {
+                                                connecting = false
+                                                connectingDevice = null
+                                            }
+                                        }
+                                    }
                                     .padding(14.dp),
-                                verticalAlignment =
-                                    Alignment.CenterVertically
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
+
                                 Text(
                                     text = "▣",
-                                    fontSize = 26.sp
+                                    fontSize = 26.sp,
+                                    color = Color(0xFFF5F5F5)
                                 )
 
-                                Spacer(
-                                    modifier = Modifier.width(12.dp)
-                                )
+                                Spacer(Modifier.width(12.dp))
 
                                 Column(
                                     modifier = Modifier.weight(1f)
                                 ) {
+
                                     Text(
                                         text = device.name,
-                                        fontWeight =
-                                            FontWeight.SemiBold,
+                                        fontWeight = FontWeight.SemiBold,
                                         fontSize = 14.sp
                                     )
 
+                                    Spacer(Modifier.height(4.dp))
+
                                     Text(
-                                        text = if (device.isResolved) {
-                                            "Ready to pair"
-                                        } else {
-                                            "Resolving device..."
+                                        text = when {
+                                            isConnecting -> "Connecting..."
+                                            device.isResolved -> "Ready to pair"
+                                            else -> "Resolving device..."
                                         },
                                         fontSize = 11.sp,
                                         color = Color(0xFF909090)
                                     )
 
                                     if (device.isResolved) {
+                                        val address = device.addresses.first()
+
+                                        val endpoint =
+                                            if (address.contains(":")) {
+                                                "[$address]:${device.port}"
+                                            } else {
+                                                "$address:${device.port}"
+                                            }
+
                                         Text(
-                                            text = "${device.addresses.first()}:${device.port}",
+                                            text = endpoint,
                                             fontSize = 10.sp,
-                                            color = Color(0xFF707070)
+                                            color = Color(0xFF909090)
                                         )
                                     }
+                                }
+
+                                if (isConnecting) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                } else if (device.isResolved) {
+                                    Text(
+                                        text = "›",
+                                        fontSize = 24.sp,
+                                        color = Color(0xFF909090)
+                                    )
                                 }
                             }
                         }
@@ -184,9 +268,11 @@ fun PairingDialog(onDismiss: () -> Unit) {
                 }
             }
         },
-
         confirmButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(
+                onClick = onDismiss,
+                enabled = !connecting
+            ) {
                 Text("Close")
             }
         }

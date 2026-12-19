@@ -8,6 +8,7 @@ final class DiscoveryService: ObservableObject {
     @Published private(set) var status = "Stopped"
     @Published private(set) var port: UInt16?
 
+    private let connectionManager = ConnectionManager()
     private var listener: NWListener?
     private let queue = DispatchQueue(
         label: "xyz.flux3tor.loom.discovery"
@@ -70,9 +71,10 @@ final class DiscoveryService: ObservableObject {
                 }
             }
 
+            let manager = connectionManager
+
             listener.newConnectionHandler = { connection in
-                print("[loom] Incoming connection")
-                connection.cancel()
+                manager.accept(connection)
             }
 
             self.listener = listener
