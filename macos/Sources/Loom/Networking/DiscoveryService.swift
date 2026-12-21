@@ -18,8 +18,10 @@ final class DiscoveryService: ObservableObject {
         guard listener == nil else { return }
 
         do {
+            let parameters = try TLSIdentity.makeParameters()
+
             let listener = try NWListener(
-                using: .tcp,
+                using: parameters,
                 on: .any
             )
 

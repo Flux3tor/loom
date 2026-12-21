@@ -6,9 +6,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import xyz.flux3tor.loom.models.Device
+import java.io.DataInputStream
 import java.net.InetSocketAddress
-import java.net.Socket
 import java.net.Proxy
+import java.net.Socket
+import java.security.MessageDigest
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 import kotlin.coroutines.coroutineContext
 
 class ConnectionManager {
@@ -16,6 +24,72 @@ class ConnectionManager {
     companion object {
         private const val TAG = "loom.connection"
         private const val TIMEOUT = 5000
+
+        // Temporary development certificate fingerprint.
+        private const val CERT_FINGERPRINT =
+            "1A:F2:3A:14:D5:41:02:3C:5E:99:29:B7:59:2E:16:71:" +
+                    "95:44:60:F3:0A:8C:5A:4B:6C:97:DF:1E:C6:EA:0E:D7"
+    }
+
+    private fun createSSLContext(): SSLContext {
+
+        val expectedFingerprint = CERT_FINGERPRINT
+            .replace(":", "")
+            .chunked(2)
+            .map { it.toInt(16).toByte() }
+            .toByteArray()
+
+        val trustManager = object : X509TrustManager {
+
+            override fun getAcceptedIssuers():
+                    Array<X509Certificate> = emptyArray()
+
+            override fun checkClientTrusted(
+                chain: Array<out X509Certificate>?,
+                authType: String?
+            ) {
+                throw CertificateException(
+                    "Client certificates are not supported"
+                )
+            }
+
+            override fun checkServerTrusted(
+                chain: Array<out X509Certificate>?,
+                authType: String?
+            ) {
+
+                val certificate = chain?.firstOrNull()
+                    ?: throw CertificateException(
+                        "Server certificate missing"
+                    )
+
+                certificate.checkValidity()
+
+                val actualFingerprint =
+                    MessageDigest.getInstance("SHA-256")
+                        .digest(certificate.encoded)
+
+                if (!MessageDigest.isEqual(
+                        expectedFingerprint,
+                        actualFingerprint
+                    )
+                ) {
+                    throw CertificateException(
+                        "Device certificate fingerprint mismatch"
+                    )
+                }
+
+                Log.d(TAG, "Certificate fingerprint verified")
+            }
+        }
+
+        return SSLContext.getInstance("TLS").apply {
+            init(
+                null,
+                arrayOf<TrustManager>(trustManager),
+                null
+            )
+        }
     }
 
     suspend fun ping(device: Device): Result<Long> =
@@ -45,14 +119,14 @@ class ConnectionManager {
                 coroutineContext.ensureActive()
 
                 try {
+
                     val startTime = System.nanoTime()
 
-                    val socket = Socket(Proxy.NO_PROXY)
-
-                    socket.use {
+                    Socket(Proxy.NO_PROXY).use { tcpSocket ->
 
                         device.network?.let { network ->
-                            network.bindSocket(socket)
+
+                            network.bindSocket(tcpSocket)
 
                             Log.d(
                                 TAG,
@@ -60,15 +134,15 @@ class ConnectionManager {
                             )
                         }
 
-                        socket.soTimeout = TIMEOUT
-                        socket.tcpNoDelay = true
+                        tcpSocket.soTimeout = TIMEOUT
+                        tcpSocket.tcpNoDelay = true
 
                         Log.d(
                             TAG,
                             "Connecting to $address:${device.port}"
                         )
 
-                        socket.connect(
+                        tcpSocket.connect(
                             InetSocketAddress(
                                 address,
                                 device.port
@@ -76,69 +150,94 @@ class ConnectionManager {
                             TIMEOUT
                         )
 
-                        Log.d(
-                            TAG,
-                            "Connected from ${socket.localSocketAddress}"
-                        )
+                        Log.d(TAG, "TCP connected")
 
-                        val output = socket.getOutputStream()
-                        val input = socket.getInputStream()
+                        val sslContext = createSSLContext()
 
-                        output.write(
-                            "PING\n".toByteArray(Charsets.UTF_8)
-                        )
+                        val sslSocket =
+                            sslContext.socketFactory.createSocket(
+                                tcpSocket,
+                                address,
+                                device.port,
+                                true
+                            ) as SSLSocket
 
-                        output.flush()
+                        sslSocket.use { tls ->
 
-                        Log.d(TAG, "Sent: PING")
+                            tls.useClientMode = true
+                            tls.soTimeout = TIMEOUT
 
-                        val response = ByteArray(5)
-                        var offset = 0
+                            val allowedProtocols =
+                                setOf("TLSv1.2", "TLSv1.3")
 
-                        while (offset < response.size) {
+                            tls.enabledProtocols =
+                                tls.supportedProtocols
+                                    .filter {
+                                        it in allowedProtocols
+                                    }
+                                    .toTypedArray()
+
+                            Log.d(TAG, "Starting TLS handshake")
+
+                            tls.startHandshake()
+
+                            Log.d(
+                                TAG,
+                                "TLS established: ${tls.session.protocol}"
+                            )
+
+                            Log.d(
+                                TAG,
+                                "Cipher: ${tls.session.cipherSuite}"
+                            )
 
                             coroutineContext.ensureActive()
 
-                            val count = input.read(
-                                response,
-                                offset,
-                                response.size - offset
+                            val output = tls.getOutputStream()
+
+                            output.write(
+                                "PING\n".toByteArray(
+                                    Charsets.UTF_8
+                                )
                             )
 
-                            if (count == -1) {
+                            output.flush()
+
+                            Log.d(TAG, "Sent encrypted PING")
+
+                            val response = ByteArray(5)
+
+                            DataInputStream(
+                                tls.getInputStream()
+                            ).readFully(response)
+
+                            val message = response.toString(
+                                Charsets.UTF_8
+                            )
+
+                            if (message != "PONG\n") {
                                 throw IllegalStateException(
-                                    "Connection closed unexpectedly"
+                                    "Unexpected response: $message"
                                 )
                             }
 
-                            offset += count
-                        }
+                            val latency =
+                                (System.nanoTime() - startTime) /
+                                        1_000_000
 
-                        val message = response.toString(
-                            Charsets.UTF_8
-                        )
+                            Log.d(
+                                TAG,
+                                "Received encrypted PONG in ${latency}ms"
+                            )
 
-                        if (message != "PONG\n") {
-                            throw IllegalStateException(
-                                "Unexpected response: $message"
+                            return@withContext Result.success(
+                                latency
                             )
                         }
-
-                        val latency =
-                            (System.nanoTime() - startTime) /
-                                    1_000_000
-
-                        Log.d(
-                            TAG,
-                            "Received PONG in ${latency}ms"
-                        )
-
-                        return@withContext Result.success(
-                            latency
-                        )
                     }
 
                 } catch (e: CancellationException) {
+
                     throw e
 
                 } catch (e: Exception) {
@@ -147,7 +246,7 @@ class ConnectionManager {
 
                     Log.e(
                         TAG,
-                        "Connection failed: $address",
+                        "Secure connection failed: $address",
                         e
                     )
                 }
