@@ -13,6 +13,9 @@ final class ConnectionManager: Sendable {
     /// Capabilities this device advertises during pairing/hello.
     private let capabilities = ["clipboard", "notification"]
 
+    /// Timeout for connection attempts (seconds).
+    private let connectTimeout: TimeInterval = 5
+
     func accept(_ connection: NWConnection) {
         connection.stateUpdateHandler = { state in
             switch state {
@@ -35,6 +38,108 @@ final class ConnectionManager: Sendable {
 
         let decoder = LoomFrameDecoder()
         pump(connection: connection, decoder: decoder)
+    }
+
+    /// Initiates an outgoing pairing connection to a discovered peer.
+    ///
+    /// Establishes a mutual-TLS connection whose trust manager accepts only the
+    /// single `expectedPeerFingerprint` — narrow, non-permissive trust for the
+    /// pairing handshake. Performs a `hello` exchange so both sides complete
+    /// capability negotiation.
+    ///
+    /// - Parameters:
+    ///   - host: The peer's hostname or IP address.
+    ///   - port: The peer's port.
+    ///   - expectedPeerFingerprint: The peer's expected certificate fingerprint.
+    /// - Returns: `true` if the pairing handshake completed successfully.
+    func pair(
+        host: String,
+        port: UInt16,
+        expectedPeerFingerprint: String
+    ) async -> Bool {
+        let params: NWParameters
+        do {
+            params = try DeviceIdentity.shared.makePairingTLSParameters(
+                expectedFingerprint: expectedPeerFingerprint
+            )
+        } catch {
+            print("[loom] Failed to create pairing TLS parameters: \(error)")
+            return false
+        }
+
+        let connection = NWConnection(
+            host: NWEndpoint.Host(host),
+            port: NWEndpoint.Port(rawValue: port)!,
+            using: params
+        )
+
+        return await withCheckedContinuation { continuation in
+            var completed = false
+
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if !completed {
+                        completed = true
+                        self.sendHello(on: connection) { success in
+                            continuation.resume(returning: success)
+                        }
+                    }
+
+                case .failed(let error):
+                    if !completed {
+                        completed = true
+                        print("[loom] Pairing connection failed: \(error)")
+                        continuation.resume(returning: false)
+                    }
+
+                case .cancelled:
+                    if !completed {
+                        completed = true
+                        continuation.resume(returning: false)
+                    }
+
+                default:
+                    break
+                }
+            }
+
+            connection.start(queue: queue)
+
+            // Timeout
+            queue.asyncAfter(deadline: .now() + connectTimeout) {
+                if !completed {
+                    completed = true
+                    connection.cancel()
+                    continuation.resume(returning: false)
+                }
+            }
+        }
+    }
+
+    private func sendHello(
+        on connection: NWConnection,
+        completion: @escaping (Bool) -> Void
+    ) {
+        do {
+            let frame = try LoomFrameEncoder.encode(
+                LoomMessage.hello(name: localName, capabilities: capabilities)
+            )
+            connection.send(
+                content: frame,
+                completion: .contentProcessed { error in
+                    if let error {
+                        print("[loom] Send hello error: \(error)")
+                        completion(false)
+                    } else {
+                        completion(true)
+                    }
+                }
+            )
+        } catch {
+            print("[loom] Encode hello error: \(error)")
+            completion(false)
+        }
     }
 
     private func pump(connection: NWConnection, decoder: LoomFrameDecoder) {

@@ -1,0 +1,184 @@
+import Foundation
+
+/// Orchestrates secure out-of-band device pairing.
+///
+/// Pairing is the only path that adds a peer to the fail-closed trust store.
+/// A pairing session is short-lived and must be explicitly confirmed by the
+/// user comparing full SHA-256 fingerprints out of band. Cancellation or
+/// expiry discards all transient state; no partial trust is ever persisted.
+final class PairingManager: @unchecked Sendable {
+
+    static let shared = PairingManager()
+
+    private let queue = DispatchQueue(
+        label: "xyz.flux3tor.loom.pairing",
+        attributes: .concurrent
+    )
+
+    private var sessions: [UUID: PairingSession] = [:]
+
+    /// Persistent names for paired fingerprints (display only; trust is in
+    /// DeviceIdentity's peer pin allowlist).
+    private var pairedNames: [String: String] = [:] // fingerprint -> name
+
+    private init() {
+        loadPairedNames()
+    }
+
+    // MARK: - Local identity
+
+    var localFingerprint: String {
+        queue.sync { DeviceIdentity.shared.localFingerprint }
+    }
+
+    // MARK: - Paired devices
+
+    var pairedDevices: [PairedDevice] {
+        queue.sync {
+            DeviceIdentity.shared.trustedPeerFingerprints.map { fingerprint in
+                PairedDevice(
+                    fingerprint: fingerprint,
+                    name: pairedNames[fingerprint] ?? "Unknown device"
+                )
+            }.sorted { $0.name < $1.name }
+        }
+    }
+
+    func isPaired(_ fingerprint: String) -> Bool {
+        (try? DeviceIdentity.normalizeFingerprint(fingerprint))
+            .map { DeviceIdentity.shared.isTrusted($0) } ?? false
+    }
+
+    func name(for fingerprint: String) -> String {
+        queue.sync { pairedNames[fingerprint] ?? "Unknown device" }
+    }
+
+    /// Permanently forget / revoke a paired device, removing its trust pin.
+    func forget(_ fingerprint: String) throws {
+        let normalized = try DeviceIdentity.normalizeFingerprint(fingerprint)
+        try queue.sync(flags: .barrier) {
+            try DeviceIdentity.shared.removeTrustedPeer(normalized)
+            pairedNames.removeValue(forKey: normalized)
+            persistPairedNames()
+        }
+    }
+
+    // MARK: - Pairing sessions
+
+    /// Begin a pairing attempt with a discovered peer. Returns the session;
+    /// the caller displays `localFingerprint` to the user and collects the
+    /// peer's fingerprint for confirmation.
+    func beginPairing(peerName: String, peerAddress: String?) -> PairingSession {
+        let session = PairingSession(
+            peerName: peerName,
+            peerAddress: peerAddress,
+            localFingerprint: localFingerprint
+        )
+        queue.async(flags: .barrier) {
+            self.sessions[session.id] = session
+            self.expireStaleSessionsLocked()
+        }
+        return session
+    }
+
+    /// Called during the TLS pairing handshake once the peer's certificate
+    /// fingerprint has been observed.
+    func observePeerFingerprint(sessionId: UUID, fingerprint: String) throws {
+        let normalized = try DeviceIdentity.normalizeFingerprint(fingerprint)
+        try queue.sync(flags: .barrier) {
+            guard let session = sessions[sessionId] else {
+                throw PairingError.sessionNotFound
+            }
+            guard !session.isExpired else {
+                session.markFailed()
+                throw PairingError.sessionExpired
+            }
+            guard session.status == .initiated else {
+                throw PairingError.invalidState
+            }
+            session.observedPeerFingerprint(normalized)
+        }
+    }
+
+    /// User confirms out-of-band that the peer's displayed fingerprint matches
+    /// what they see locally. Pins the peer's fingerprint persistently.
+    func confirm(sessionId: UUID, peerFingerprint: String) throws {
+        let normalized = try DeviceIdentity.normalizeFingerprint(peerFingerprint)
+
+        try queue.sync(flags: .barrier) {
+            guard let session = sessions[sessionId] else {
+                throw PairingError.sessionNotFound
+            }
+            guard !session.isExpired else {
+                session.markFailed()
+                throw PairingError.sessionExpired
+            }
+            guard session.status == .awaitingConfirm,
+                  let observed = session.peerFingerprint else {
+                throw PairingError.invalidState
+            }
+
+            // Fail-closed: the confirmed fingerprint must match what the peer
+            // actually presented during the TLS handshake.
+            guard observed == normalized else {
+                session.markFailed()
+                throw PairingError.fingerprintMismatch
+            }
+
+            guard !DeviceIdentity.shared.isTrusted(normalized) else {
+                throw PairingError.alreadyPaired
+            }
+
+            try DeviceIdentity.shared.addTrustedPeer(normalized)
+            pairedNames[normalized] = session.peerName
+            persistPairedNames()
+            try session.confirm()
+        }
+    }
+
+    func cancel(sessionId: UUID) {
+        queue.async(flags: .barrier) {
+            self.sessions[sessionId]?.cancel()
+        }
+    }
+
+    /// Drop any sessions whose lifetime has elapsed without confirmation.
+    func expireStaleSessions() {
+        queue.async(flags: .barrier) {
+            self.expireStaleSessionsLocked()
+        }
+    }
+
+    private func expireStaleSessionsLocked() {
+        for (_, session) in sessions where session.isExpired &&
+            (session.status == .initiated || session.status == .awaitingConfirm) {
+            session.markFailed()
+        }
+    }
+}
+
+/// A paired (trusted) device.
+struct PairedDevice: Sendable, Equatable {
+    let fingerprint: String
+    let name: String
+}
+
+// MARK: - Persistence
+
+private extension PairingManager {
+    private static let namesKey = "xyz.flux3tor.loom.pairedNames"
+
+    func loadPairedNames() {
+        guard let data = UserDefaults.standard.data(forKey: Self.namesKey),
+              let names = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return
+        }
+        pairedNames = names
+    }
+
+    func persistPairedNames() {
+        if let data = try? JSONEncoder().encode(pairedNames) {
+            UserDefaults.standard.set(data, forKey: Self.namesKey)
+        }
+    }
+}

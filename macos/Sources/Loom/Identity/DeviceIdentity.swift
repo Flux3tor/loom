@@ -146,6 +146,47 @@ final class DeviceIdentity: @unchecked Sendable {
         return NWParameters(tls: tlsOptions, tcp: tcpOptions)
     }
 
+    /// Returns `NWParameters` for bootstrapping a new pairing. Presents the local
+    /// identity (mutual TLS) and trusts only the single `expectedFingerprint` —
+    /// no other peer is accepted. This is narrow, time-bounded trust for the
+    /// pairing handshake; it is deliberately NOT permissive.
+    func makePairingTLSParameters(expectedFingerprint: String) throws -> NWParameters {
+        let identityRef = try queue.sync { try loadSecIdentity() }
+
+        guard let localIdentity = sec_identity_create(identityRef) else {
+            throw DeviceIdentityError.identityCreationFailed(-1)
+        }
+
+        let expected = try DeviceIdentity.normalizeFingerprint(expectedFingerprint)
+
+        let tlsOptions = NWProtocolTLS.Options()
+        let securityOptions = tlsOptions.securityProtocolOptions
+
+        sec_protocol_options_set_local_identity(securityOptions, localIdentity)
+        sec_protocol_options_set_min_tls_protocol_version(securityOptions, .TLSv12)
+
+        sec_protocol_options_set_verify_block(
+            securityOptions,
+            { _, trust, completion in
+                let secTrust = unsafeBitCast(trust, to: SecTrust.self)
+                guard SecTrustGetCertificateCount(secTrust) > 0,
+                      let peerCert = SecTrustGetCertificateAtIndex(secTrust, 0) else {
+                    completion(false)
+                    return
+                }
+
+                let peerFingerprint = DeviceIdentity.shared.certificateFingerprint(peerCert)
+                completion(peerFingerprint == expected)
+            },
+            queue
+        )
+
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+
+        return NWParameters(tls: tlsOptions, tcp: tcpOptions)
+    }
+
     // MARK: - Private
 
     private func loadExistingIdentity() throws -> String? {
