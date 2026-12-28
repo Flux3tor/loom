@@ -37,7 +37,7 @@ class DeviceIdentity private constructor(
     private val context: Context,
     private val keyStore: KeyStore,
     private val sharedPrefs: SharedPreferences
-) {
+) : TrustStore {
 
     companion object {
         @Volatile private var instance: DeviceIdentity? = null
@@ -79,19 +79,19 @@ class DeviceIdentity private constructor(
         }
     }
 
-    val localFingerprint: String
+    override val localFingerprint: String
         get() = synchronized(lock) { _localFingerprint }
 
-    val trustedPeerFingerprints: Set<String>
+    override val trustedPeerFingerprints: Set<String>
         get() = synchronized(lock) { _trustedPeers.toSet() }
 
-    fun isTrusted(fingerprint: String): Boolean {
+    override fun isTrusted(fingerprint: String): Boolean {
         val normalized = runCatching { Fingerprint.normalizeFingerprint(fingerprint) }
             .getOrDefault(fingerprint)
         return synchronized(lock) { _trustedPeers.contains(normalized) }
     }
 
-    fun addTrustedPeer(fingerprint: String) {
+    override fun addTrustedPeer(fingerprint: String) {
         val normalized = Fingerprint.normalizeFingerprint(fingerprint)
         synchronized(lock) {
             _trustedPeers.add(normalized)
@@ -99,7 +99,7 @@ class DeviceIdentity private constructor(
         persistTrustedPeers()
     }
 
-    fun removeTrustedPeer(fingerprint: String) {
+    override fun removeTrustedPeer(fingerprint: String) {
         val normalized = Fingerprint.normalizeFingerprint(fingerprint)
         synchronized(lock) {
             _trustedPeers.remove(normalized)
@@ -143,6 +143,36 @@ class DeviceIdentity private constructor(
             init(
                 keyManagerFactory.keyManagers,
                 arrayOf<TrustManager>(peerVerifyingTrustManager()),
+                null
+            )
+        }
+    }
+
+    /**
+     * Returns an [SSLContext] for bootstrapping a new pairing. It presents the local
+     * identity (mutual TLS) and trusts only the single [expectedFingerprint] — no other
+     * peer is accepted. This is narrow, time-bounded trust for the pairing handshake;
+     * it is deliberately NOT permissive and does not accept arbitrary certificates.
+     * Once the user confirms out of band, [addTrustedPeer] pins the fingerprint so that
+     * subsequent connections use the ordinary fail-closed [makeSSLContext].
+     */
+    fun makePairingSSLContext(expectedFingerprint: String): SSLContext {
+        if (keyStore.getCertificate(keyAlias) == null) {
+            throw IllegalStateException("Device identity not found; call ensureIdentity()")
+        }
+
+        val expected = Fingerprint.normalizeFingerprint(expectedFingerprint)
+
+        val keyManagerFactory = KeyManagerFactory.getInstance(
+            KeyManagerFactory.getDefaultAlgorithm()
+        ).apply {
+            init(keyStore, null)
+        }
+
+        return SSLContext.getInstance("TLS").apply {
+            init(
+                keyManagerFactory.keyManagers,
+                arrayOf<TrustManager>(singleFingerprintTrustManager(expected)),
                 null
             )
         }
@@ -244,6 +274,42 @@ class DeviceIdentity private constructor(
                     )
                 }
                 Log.d(tag, "Peer certificate fingerprint verified")
+            }
+        }
+
+    private fun singleFingerprintTrustManager(expectedFingerprint: String): X509TrustManager =
+        object : X509TrustManager {
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+
+            override fun checkClientTrusted(
+                chain: Array<out X509Certificate>?,
+                authType: String?
+            ) {
+                verifyPeer(chain)
+            }
+
+            override fun checkServerTrusted(
+                chain: Array<out X509Certificate>?,
+                authType: String?
+            ) {
+                verifyPeer(chain)
+            }
+
+            private fun verifyPeer(chain: Array<out X509Certificate>?) {
+                val certificate = chain?.firstOrNull()
+                    ?: throw CertificateException("Peer certificate missing")
+                certificate.checkValidity()
+
+                val actual = MessageDigest.getInstance("SHA-256")
+                    .digest(certificate.encoded)
+                    .joinToString("") { "%02x".format(it) }
+
+                if (actual != expectedFingerprint) {
+                    throw CertificateException(
+                        "Pairing peer fingerprint not expected: $actual"
+                    )
+                }
+                Log.d(tag, "Pairing peer fingerprint matched expected value")
             }
         }
 }
