@@ -31,7 +31,7 @@ fun PairingDialog(onDismiss: () -> Unit) {
     }
 
     val connectionManager = remember {
-        ConnectionManager()
+        ConnectionManager(context)
     }
 
     val devices by discovery.devices.collectAsState()

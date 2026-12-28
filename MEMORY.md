@@ -1,0 +1,1 @@
+- [Production device identity complete](memory/production-device-identity-complete.md) — macOS + Android per-install EC P-256 identity wired into mutual TLS; Phase 3 complete.

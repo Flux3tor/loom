@@ -7,6 +7,12 @@ final class ConnectionManager: Sendable {
         label: "xyz.flux3tor.loom.connection"
     )
 
+    /// Local device name advertised in `hello` frames.
+    private let localName = Host.current().localizedName ?? "Mac"
+
+    /// Capabilities this device advertises during pairing/hello.
+    private let capabilities = ["clipboard", "notification"]
+
     func accept(_ connection: NWConnection) {
         connection.stateUpdateHandler = { state in
             switch state {
@@ -27,20 +33,14 @@ final class ConnectionManager: Sendable {
 
         connection.start(queue: queue)
 
-        receive(connection, buffer: Data())
-
-        queue.asyncAfter(deadline: .now() + 5) {
-            connection.cancel()
-        }
+        let decoder = LoomFrameDecoder()
+        pump(connection: connection, decoder: decoder)
     }
 
-    private func receive(
-        _ connection: NWConnection,
-        buffer: Data
-    ) {
+    private func pump(connection: NWConnection, decoder: LoomFrameDecoder) {
         connection.receive(
             minimumIncompleteLength: 1,
-            maximumLength: 1024
+            maximumLength: 65536
         ) { data, _, isComplete, error in
 
             if let error {
@@ -49,69 +49,62 @@ final class ConnectionManager: Sendable {
                 return
             }
 
-            var received = buffer
-
-            if let data {
-                received.append(data)
+            if let data, !data.isEmpty {
+                do {
+                    try decoder.receive(data) { [weak self] message in
+                        self?.handle(message, on: connection)
+                    }
+                } catch {
+                    print("[loom] Decode error: \(error)")
+                    connection.cancel()
+                    return
+                }
             }
 
-            guard received.count <= 1024 else {
+            if isComplete {
                 connection.cancel()
                 return
             }
 
-            if let newline = received.firstIndex(of: 10) {
-                let messageData = received.prefix(upTo: newline)
-
-                guard let message = String(
-                    data: messageData,
-                    encoding: .utf8
-                ) else {
-                    connection.cancel()
-                    return
-                }
-
-                print("[loom] Received: \(message)")
-
-                if message == "PING" {
-                    self.send(
-                        "PONG\n",
-                        to: connection
-                    )
-                } else {
-                    self.send(
-                        "ERROR\n",
-                        to: connection
-                    )
-                }
-
-            } else if isComplete {
-                connection.cancel()
-            } else {
-                self.receive(
-                    connection,
-                    buffer: received
-                )
-            }
+            self.pump(connection: connection, decoder: decoder)
         }
     }
 
-    private func send(
-        _ message: String,
-        to connection: NWConnection
-    ) {
-        connection.send(
-            content: Data(message.utf8),
-            completion: .contentProcessed { error in
+    private func handle(_ message: LoomMessage, on connection: NWConnection) {
+        print("[loom] Received \(message.type)")
 
-                if let error {
-                    print("[loom] Send error: \(error)")
-                } else {
-                    print("[loom] Response sent")
+        switch message {
+        case .hello:
+            // Echo our own hello so both sides complete capability negotiation.
+            send(.hello(name: localName, capabilities: capabilities), to: connection)
+
+        case .ping:
+            send(.pong, to: connection)
+
+        case .pong:
+            break
+
+        case .clipboard, .notification, .notificationRemoved:
+            // Application data is routed to higher layers once pairing exists.
+            break
+        }
+    }
+
+    private func send(_ message: LoomMessage, to connection: NWConnection) {
+        do {
+            let frame = try LoomFrameEncoder.encode(message)
+            connection.send(
+                content: frame,
+                completion: .contentProcessed { error in
+                    if let error {
+                        print("[loom] Send error: \(error)")
+                    } else {
+                        print("[loom] Sent \(message.type)")
+                    }
                 }
-
-                connection.cancel()
-            }
-        )
+            )
+        } catch {
+            print("[loom] Encode error: \(error)")
+        }
     }
 }

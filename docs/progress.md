@@ -1,0 +1,108 @@
+# loom — implementation progress tracker
+
+## Baseline verification (complete)
+- Android: `./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug` — PASS
+  - 20 unit tests pass (12 ProtocolCodec + 7 Fingerprint + 1 Example)
+  - Production identity: `DeviceIdentity` (Android Keystore EC P-256 + self-signed cert,
+    SHA-256 fingerprint, peer pin allowlist in SharedPreferences) + `Fingerprint` helpers;
+    `ConnectionManager` now takes a `Context` and uses
+    `DeviceIdentity.get(context).makeSSLContext()` instead of the hardcoded dev
+    `CERT_FINGERPRINT`; `PairingDialog` passes `LocalContext.current`.
+- macOS: `swift test` — PASS (23 tests: 13 protocol + 10 DeviceIdentity incl. Keychain
+  integration). `DeviceIdentity` builds clean; `makeTLSParameters()` returns `NWParameters`
+  with local identity + fail-closed peer verify block. `ConnectionManager` rewritten to
+  speak the framed JSON wire protocol (`LoomFrameEncoder`/`LoomFrameDecoder`) over the TLS
+  connection instead of the raw newline dev stub; `DiscoveryService` now uses
+  `DeviceIdentity.shared.makeTLSParameters()` (fail-closed) instead of the dev `TLSIdentity`
+  (accept-any-peer).
+- Website: `npm ci && lint && tsc && build` — PASS
+- ADB: no device currently visible (`adb devices -l` empty)
+- Xcode: Command Line Tools only; no full Xcode / `.app` bundling / notarization
+
+## Phase 1 — Project audit
+- Inspected all source trees, git history, manifests, Gradle, Package.swift, website config
+- Identified: empty docs/protocol placeholders; dev TLS fingerprint hardcoded on Android; macOS listener hard-cancels after 5s; macOS accepts any TLS client; no pairing/clip/notify implementation
+- Created docs/architecture.md, docs/roadmap.md, docs/progress.md
+
+## Phase 2 — Architecture
+- docs/architecture.md written (UI, networking, discovery, auth, storage, background, clipboard, notify layers)
+
+## Phase 3 — Production device identity (complete)
+- macOS: `DeviceIdentity.swift` — per-install EC P-256 identity in Keychain, self-signed
+  X.509 cert, SHA-256 DER fingerprint, peer pin allowlist (UserDefaults), reset/revoke.
+  `makeTLSParameters()` returns `NWParameters` with local identity + fail-closed verify
+  block. 10 unit tests pass (fingerprint helpers + Keychain integration).
+- Android: `DeviceIdentity.kt` — per-install EC P-256 identity in AndroidKeyStore,
+  self-signed X.509 cert, SHA-256 fingerprint, peer pin allowlist (SharedPreferences),
+  `makeSSLContext()` returns `SSLContext` with local identity + fail-closed trust manager.
+  `Fingerprint.kt` pure helpers (7 JVM unit tests pass). `ConnectionManager` now uses
+  `DeviceIdentity.get(context).makeSSLContext()`; `PairingDialog` passes `Context`.
+  Both platforms now do mutual TLS with pinned peer fingerprints (fail-closed). ✓
+- macOS `ConnectionManager`/`DiscoveryService` integrated: framed JSON protocol over TLS,
+  `DiscoveryService` uses `DeviceIdentity.shared.makeTLSParameters()`.
+
+## Phase 4 — Secure pairing
+- Not started: discovery display, OOB fingerprint confirmation, trusted device storage,
+  reconnect without re-pairing, forget/revoke.
+
+## Phase 5 — Communication protocol
+- Wire codec implemented and tested on both platforms:
+  - macOS: `macos/Sources/Loom/Protocol/{JSONValue,LoomMessage,LoomFrameCodec}.swift` — 13 tests PASS
+  - Android: `android/app/src/main/java/.../networking/ProtocolCodec.kt` + `ProtocolCodecTest.kt` — 13 tests PASS
+  - Schema: 4-byte BE length + UTF-8 JSON `{version,type,payload}`, 1 MiB max, partial-read safe,
+    unknown types skipped, version validation
+- docs/protocol/{README,messages,pairing}.md written
+
+## Phase 6 — Clip (clipboard sync)
+- Not started: Android ClipboardManager + macOS NSPasteboard, loop prevention, dedupe,
+  connection-aware delivery, manual sync.
+
+## Phase 7 — Notify (notification mirroring)
+- Not started: Android NotificationListenerService, macOS UNUserNotificationCenter,
+  app filters, sensitive-content protection.
+
+## Phase 8 — Device management
+- Not started: connected/paired device list, rename, disconnect, forget, reconnect,
+  per-device preferences.
+
+## Phase 9 — Settings and onboarding
+- Not started: initial setup, permissions, local network, pairing, clipboard/notify config.
+
+## Phase 10 — UI/UX polish
+- Not started: existing screens are functional stubs; needs loading/empty/error states,
+  connection indicators, accessibility.
+
+## Phase 11 — Reliability engineering
+- Not started: network sleep/wake, reconnect backoff, malformed input handling, leak checks.
+
+## Phase 12 — Security and privacy review
+- Not started: threat model, key storage review, logging audit, sensitive data handling.
+
+## Phase 13 — Comprehensive testing
+- Protocol serialization/parsing/validation tests pass on both platforms.
+- Still needed: integration, pairing state, clipboard dedupe/loop, notification filtering,
+  device persistence, timeout/reconnect tests.
+
+## Phase 14 — CI
+- Not started: GitHub Actions for Android, macOS, website.
+
+## Phase 15 — Release packaging
+- Not started: release APK, macOS .app, signing docs, packaging script.
+
+## Phase 16 — Website
+- Baseline build passes. Existing landing page preserved; not yet updated with release
+  truthfulness, screenshots, FAQ, OG metadata.
+
+## Phase 17 — Documentation
+- architecture.md, roadmap.md, progress.md written.
+- Still needed: README, install, usage, security model, privacy, build, troubleshooting,
+  contributing, vulnerability reporting, release process.
+
+## Phase 18 — Final QA
+- Not started: full audit, regression, artifact verification.
+
+## Known blockers
+- No Android device connected for physical testing; emulator/simulated peer tests only.
+- No full Xcode; macOS `.app` bundling, code signing, and notarization cannot be completed
+  locally (document remaining manual steps).
+- No signing credentials; release artifacts will be unsigned with documentation.
