@@ -15,12 +15,13 @@
 - Secure pairing workflow with out-of-band fingerprint verification
 - Clipboard synchronization (text)
 - Notification mirroring (Android → macOS)
+- Device management UI (connect, forget, rename, last seen)
+- Settings and onboarding flows (Android)
 
 ## In progress
-- Device management UI (connect, forget, rename, last seen)
+- (none)
 
 ## Planned
-- Settings and onboarding flows on both platforms
 - CI workflows (Android build/test, macOS build/test, website)
 - Release packaging (Android APK, macOS .app)
 - Documentation (README, security model, troubleshooting)

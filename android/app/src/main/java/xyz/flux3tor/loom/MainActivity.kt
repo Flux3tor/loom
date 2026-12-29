@@ -8,6 +8,7 @@ import xyz.flux3tor.loom.networking.NotificationSyncHolder
 import xyz.flux3tor.loom.networking.NotificationSyncManager
 import xyz.flux3tor.loom.ui.components.DeviceScreen
 import xyz.flux3tor.loom.ui.components.PairingDialog
+import xyz.flux3tor.loom.ui.components.SettingsScreen
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -37,6 +38,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var notificationSync: NotificationSyncManager
     private var showPairing by mutableStateOf(false)
     private var showDevices by mutableStateOf(false)
+    private var showSettings by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -76,6 +78,8 @@ class MainActivity : ComponentActivity() {
                     onShowPairingChange = { showPairing = it },
                     showDevices = showDevices,
                     onShowDevicesChange = { showDevices = it },
+                    showSettings = showSettings,
+                    onShowSettingsChange = { showSettings = it },
                     onPair = { showPairing = true }
                 )
             }
@@ -112,11 +116,13 @@ fun LoomApp(
     onShowPairingChange: (Boolean) -> Unit,
     showDevices: Boolean,
     onShowDevicesChange: (Boolean) -> Unit,
+    showSettings: Boolean,
+    onShowSettingsChange: (Boolean) -> Unit,
     onPair: () -> Unit
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
 
-    val tabs = listOf("Home", "Devices", "History")
+    val tabs = listOf("Home", "Devices", "Settings")
 
     Scaffold(
         containerColor = Background,
@@ -130,7 +136,7 @@ fun LoomApp(
                         onClick = { selectedTab = index },
                         icon = {
                             Text(
-                                text = listOf("⌂", "▣", "◷")[index],
+                                text = listOf("⌂", "▣", "⚙️")[index],
                                 fontSize = 24.sp
                             )
                         },
@@ -172,10 +178,19 @@ fun LoomApp(
                         onClick = { onShowDevicesChange(true) }
                     )
                 }
-                2 -> EmptyScreen(
-                    title = "History",
-                    description = "Your clipboard history will appear here."
-                )
+                2 -> if (showSettings) {
+                    SettingsScreen(
+                        notificationSync = notificationSync,
+                        onDismiss = { onShowSettingsChange(false) }
+                    )
+                } else {
+                    EmptyScreen(
+                        title = "Settings",
+                        description = "Configure clipboard, notifications, and the blocklist.",
+                        buttonText = "Open settings",
+                        onClick = { onShowSettingsChange(true) }
+                    )
+                }
             }
         }
     }

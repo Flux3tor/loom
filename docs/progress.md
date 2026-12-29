@@ -124,8 +124,11 @@
   rename/connect UI left for Phase 10 polish.
 - Verified: Android assembleDebug + testDebugUnitTest + lintDebug PASS.
 
-## Phase 9 — Settings and onboarding
-- Not started: initial setup, permissions, local network, pairing, clipboard/notify config.
+## Phase 9 — Settings and onboarding (complete)
+- Android: `SettingsScreen.kt` (new) — Settings screen with local network status, clipboard/notification toggles, and a notification blocklist (add/remove package names) backed by `NotificationSyncManager.blockedPackages()`/`addBlockedPackage()`/`removeBlockedPackage()`.
+- Android: `MainActivity.kt` — added a Settings tab alongside Home and Devices; `showSettings` state in `LoomApp`; `notificationSync` threaded through to `SettingsScreen` and `PairingDialog`.
+- Android: `NotificationSyncManager.kt` — added `blockedPackages(): Set<String>` getter so the Settings screen can snapshot the current blocklist.
+- Verified: `./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug` — PASS.
 
 ## Phase 10 — UI/UX polish
 - Not started: existing screens are functional stubs; needs loading/empty/error states,

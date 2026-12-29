@@ -74,6 +74,16 @@ class NotificationSyncManager(private val sender: ClipboardSender) {
         }
     }
 
+    /// Returns the current set of blocked package names (copy).
+    fun blockedPackages(): Set<String> {
+        stateLock.lock()
+        try {
+            return blockedPackages.toSet()
+        } finally {
+            stateLock.unlock()
+        }
+    }
+
     /// Forward a posted notification to the connected peer, if not blocked.
     suspend fun sendPostedNotification(
         id: String,
