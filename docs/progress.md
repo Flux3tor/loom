@@ -146,10 +146,10 @@
 - Remaining: written threat model / security model document.
 - Verified: `./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug` — PASS.
 
-## Phase 13 — Comprehensive testing
-- Protocol serialization/parsing/validation tests pass on both platforms.
-- Still needed: integration, pairing state, clipboard dedupe/loop, notification filtering,
-  device persistence, timeout/reconnect tests.
+## Phase 13 — Comprehensive testing (partial, Android)
+- Protocol serialization/parsing/validation, Fingerprint, Clipboard dedupe/loop, and PairingManager state unit tests pass on Android (existing suites).
+- Still needed: integration, notification filtering, device persistence, timeout/reconnect tests — these require a physical device or Robolectric and remain pending (no Android device visible via ADB).
+- Verified: `./gradlew :app:testDebugUnitTest` — PASS.
 
 ## Phase 14 — CI
 - Not started: GitHub Actions for Android, macOS, website.
