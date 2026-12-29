@@ -25,10 +25,17 @@ final class ConnectionManager: Sendable, ClipboardSending {
 
     /// Callback for incoming clipboard messages from peers.
     ///
-    /// Set once during setup (before any connections are active), so concurrent
-    /// access is safe. Marked `unsafe` because all connection state is serialized
-    /// on the private `queue`; the compiler cannot infer that.
-    nonisolated(unsafe) var onClipboardReceived: (@Sendable (String) -> Void)? = nil
+    /// Set once during setup (before any connections are active). Access is
+    /// serialized through `clipboardReceivedLock` so the `Sendable` conformance
+    /// is sound without `unsafe` annotations.
+    private let clipboardReceivedLock = OSAllocatedUnfairLock<(@Sendable (String) -> Void)?>(
+        initialState: nil
+    )
+
+    var onClipboardReceived: (@Sendable (String) -> Void)? {
+        get { clipboardReceivedLock.withLock { $0 } }
+        set { clipboardReceivedLock.withLock { $0 = newValue } }
+    }
 
     /// Sends a single protocol message to a peer over a fresh mutual-TLS connection.
     /// Used for clipboard, notification, and other one-way data messages after pairing.

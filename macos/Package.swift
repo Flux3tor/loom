@@ -8,13 +8,23 @@ let package = Package(
         .macOS(.v14)
     ],
     products: [
-        .library(name: "loom", targets: ["loom"])
+        .library(name: "loom", targets: ["loom"]),
+        .executable(name: "loom", targets: ["LoomUI"])
     ],
     targets: [
         .target(
             name: "loom",
             path: "Sources/Loom",
             exclude: ["Loom.swift"],
+            swiftSettings: [
+                .enableUpcomingFeature("ApproachableConcurrency")
+            ]
+        ),
+        .executableTarget(
+            name: "LoomUI",
+            dependencies: ["loom"],
+            path: "Sources/Loom",
+            sources: ["Loom.swift"],
             swiftSettings: [
                 .enableUpcomingFeature("ApproachableConcurrency")
             ]

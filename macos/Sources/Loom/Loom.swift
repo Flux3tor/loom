@@ -240,6 +240,21 @@ struct loomMenuView: View {
     }
 }
 
+/// Observable state for `PairingView`, used instead of `@State` because the
+/// SwiftUI `@State` macro is unavailable in this Command Line Tools environment.
+final class PairingViewState: ObservableObject {
+    @Published var peerAddress = ""
+    @Published var peerFingerprint = ""
+    @Published var isPairing = false
+    @Published var pairingMessage = ""
+    @Published var pairingError = false
+    @Published var showingConfirm = false
+    @Published var confirmDeviceName = ""
+    @Published var confirmPeerFingerprint = ""
+    @Published var confirmPeerAddress = ""
+    @Published var pairingSessionId: UUID? = nil
+}
+
 /// Full pairing UI for macOS. Shows the local fingerprint, collects the peer's
 /// fingerprint and address, initiates a narrow mutual-TLS pairing handshake, and
 /// presents an out-of-band confirmation step before pinning the peer's trust.
@@ -248,16 +263,7 @@ private struct PairingView: View {
     let connectionManager: ConnectionManager
     let clipboardSync: ClipboardSyncManager
 
-    @State private var peerAddress = ""
-    @State private var peerFingerprint = ""
-    @State private var isPairing = false
-    @State private var pairingMessage = ""
-    @State private var pairingError = false
-    @State private var showingConfirm = false
-    @State private var confirmDeviceName = ""
-    @State private var confirmPeerFingerprint = ""
-    @State private var confirmPeerAddress = ""
-    @State private var pairingSessionId: UUID?
+    @StateObject private var viewModel = PairingViewState()
 
     var body: some View {
         VStack(spacing: 14) {
@@ -287,7 +293,7 @@ private struct PairingView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                TextField("SHA-256 fingerprint", text: $peerFingerprint)
+                TextField("SHA-256 fingerprint", text: $viewModel.peerFingerprint)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 11, design: .monospaced))
             }
@@ -298,17 +304,17 @@ private struct PairingView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                TextField("e.g. 192.168.1.42:8080", text: $peerAddress)
+                TextField("e.g. 192.168.1.42:8080", text: $viewModel.peerAddress)
                     .textFieldStyle(.roundedBorder)
             }
 
             // MARK: Status message
-            if !pairingMessage.isEmpty {
+            if !viewModel.pairingMessage.isEmpty {
                 HStack(spacing: 8) {
-                    Image(systemName: pairingError ? "xmark.circle.fill" : "checkmark.circle.fill")
-                        .foregroundStyle(pairingError ? .red : .green)
+                    Image(systemName: viewModel.pairingError ? "xmark.circle.fill" : "checkmark.circle.fill")
+                        .foregroundStyle(viewModel.pairingError ? .red : .green)
                         .font(.caption)
-                    Text(pairingMessage)
+                    Text(viewModel.pairingMessage)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -320,26 +326,26 @@ private struct PairingView: View {
                     await pair()
                 }
             } label: {
-                if isPairing {
+                if viewModel.isPairing {
                     ProgressView()
                 } else {
                     Text("Pair")
                 }
             }
-            .disabled(isPairing || peerAddress.isEmpty || peerFingerprint.isEmpty)
+            .disabled(viewModel.isPairing || viewModel.peerAddress.isEmpty || viewModel.peerFingerprint.isEmpty)
             .buttonStyle(.plain)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 8)
             .background(
-                Color.white.opacity(isPairing || peerAddress.isEmpty || peerFingerprint.isEmpty ? 0.06 : 0.18),
+                Color.white.opacity(viewModel.isPairing || viewModel.peerAddress.isEmpty || viewModel.peerFingerprint.isEmpty ? 0.06 : 0.18),
                 in: RoundedRectangle(cornerRadius: 8)
             )
-            .foregroundStyle(isPairing || peerAddress.isEmpty || peerFingerprint.isEmpty ? .secondary : .primary)
+            .foregroundStyle(viewModel.isPairing || viewModel.peerAddress.isEmpty || viewModel.peerFingerprint.isEmpty ? .secondary : .primary)
 
             Divider()
 
             // MARK: Confirmation step
-            if showingConfirm {
+            if viewModel.showingConfirm {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Confirm pairing")
                         .font(.caption)
@@ -350,10 +356,10 @@ private struct PairingView: View {
                         .foregroundStyle(.secondary)
 
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Device: \(confirmDeviceName)")
+                        Text("Device: \(viewModel.confirmDeviceName)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Text(confirmPeerFingerprint)
+                        Text(viewModel.confirmPeerFingerprint)
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.primary)
                             .padding(6)
@@ -363,9 +369,9 @@ private struct PairingView: View {
 
                     HStack(spacing: 10) {
                         Button("Cancel") {
-                            showingConfirm = false
-                            pairingMessage = ""
-                            pairingError = false
+                            viewModel.showingConfirm = false
+                            viewModel.pairingMessage = ""
+                            viewModel.pairingError = false
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(.secondary)
@@ -431,33 +437,33 @@ private struct PairingView: View {
     // MARK: - Actions
 
     private func pair() async {
-        isPairing = true
-        pairingMessage = ""
-        pairingError = false
+        viewModel.isPairing = true
+        viewModel.pairingMessage = ""
+        viewModel.pairingError = false
 
-        let parts = peerAddress.split(separator: ":")
+        let parts = viewModel.peerAddress.split(separator: ":")
         guard parts.count == 2, let port = UInt16(parts[1]) else {
-            pairingMessage = "Invalid address format. Use host:port"
-            pairingError = true
-            isPairing = false
+            viewModel.pairingMessage = "Invalid address format. Use host:port"
+            viewModel.pairingError = true
+            viewModel.isPairing = false
             return
         }
 
         let host = String(parts[0])
         let normalizedFp: String
         do {
-            normalizedFp = try DeviceIdentity.normalizeFingerprint(peerFingerprint)
+            normalizedFp = try DeviceIdentity.normalizeFingerprint(viewModel.peerFingerprint)
         } catch {
-            pairingMessage = "Invalid fingerprint (expect 64 hex chars)"
-            pairingError = true
-            isPairing = false
+            viewModel.pairingMessage = "Invalid fingerprint (expect 64 hex chars)"
+            viewModel.pairingError = true
+            viewModel.isPairing = false
             return
         }
 
         // Create a pairing session so the OOB confirmation step can pin trust.
         let session = PairingManager.shared.beginPairing(
             peerName: "Peer (\(host))",
-            peerAddress: peerAddress
+            peerAddress: viewModel.peerAddress
         )
 
         let success = await connectionManager.pair(
@@ -473,59 +479,59 @@ private struct PairingView: View {
                     sessionId: session.id,
                     fingerprint: normalizedFp
                 )
-                pairingSessionId = session.id
-                confirmDeviceName = "Peer (\(host))"
-                confirmPeerFingerprint = normalizedFp
-                confirmPeerAddress = peerAddress
-                showingConfirm = true
+                viewModel.pairingSessionId = session.id
+                viewModel.confirmDeviceName = "Peer (\(host))"
+                viewModel.confirmPeerFingerprint = normalizedFp
+                viewModel.confirmPeerAddress = viewModel.peerAddress
+                viewModel.showingConfirm = true
             } else {
-                pairingMessage = "Pairing failed — check address and fingerprint"
-                pairingError = true
+                viewModel.pairingMessage = "Pairing failed — check address and fingerprint"
+                viewModel.pairingError = true
             }
-            isPairing = false
+            viewModel.isPairing = false
         }
     }
 
     private func confirmPairing() async {
-        guard let sessionId = pairingSessionId else {
-            pairingMessage = "Pairing session lost"
-            pairingError = true
-            showingConfirm = false
+        guard let sessionId = viewModel.pairingSessionId else {
+            viewModel.pairingMessage = "Pairing session lost"
+            viewModel.pairingError = true
+            viewModel.showingConfirm = false
             return
         }
 
         do {
             try PairingManager.shared.confirm(
                 sessionId: sessionId,
-                peerFingerprint: confirmPeerFingerprint
+                peerFingerprint: viewModel.confirmPeerFingerprint
             )
         } catch {
-            pairingMessage = "Confirm failed: \(error.localizedDescription)"
-            pairingError = true
-            showingConfirm = false
+            viewModel.pairingMessage = "Confirm failed: \(error.localizedDescription)"
+            viewModel.pairingError = true
+            viewModel.showingConfirm = false
             return
         }
 
-        showingConfirm = false
-        pairingSessionId = nil
+        viewModel.showingConfirm = false
+        viewModel.pairingSessionId = nil
 
         // Connect clipboard sync to the paired device so clipboard messages
         // can be sent to and received from this peer.
-        let parts = confirmPeerAddress.split(separator: ":")
+        let parts = viewModel.confirmPeerAddress.split(separator: ":")
         if parts.count == 2, let port = UInt16(parts[1]) {
             let device = Device(
-                name: confirmDeviceName,
+                name: viewModel.confirmDeviceName,
                 addresses: [String(parts[0])],
                 port: port
             )
             clipboardSync.setConnectedDevice(device)
         }
 
-        pairingMessage = "Paired with \(confirmDeviceName)"
-        pairingError = false
-        peerAddress = ""
-        peerFingerprint = ""
-        confirmPeerAddress = ""
+        viewModel.pairingMessage = "Paired with \(viewModel.confirmDeviceName)"
+        viewModel.pairingError = false
+        viewModel.peerAddress = ""
+        viewModel.peerFingerprint = ""
+        viewModel.confirmPeerAddress = ""
     }
 }
 

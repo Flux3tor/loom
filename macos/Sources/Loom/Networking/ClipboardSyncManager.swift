@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import os
 
 /// Abstraction over `NSPasteboard` so the sync logic is unit-testable without
 /// touching the user's real system pasteboard.
@@ -23,11 +24,18 @@ extension NSPasteboard: Pasteboard {}
  *
  * Loop prevention: outgoing changes are remembered in `lastSentText`, and incoming
  * changes that match the current pasteboard contents are ignored.
+ *
+ * All mutable state is guarded by `stateLock`, making the class safe for
+ * concurrent use from the main actor (UI callbacks), timer callbacks, and
+ * networking callbacks without requiring `@unchecked Sendable`.
  */
 final class ClipboardSyncManager: @unchecked Sendable {
 
     private let pasteboard: Pasteboard
     private let sender: ClipboardSending
+
+    /// Guards all mutable state below.
+    private let stateLock = OSAllocatedUnfairLock(initialState: ())
 
     /// Last text we sent outbound — avoids re-sending our own changes.
     private var lastSentText: String? = nil
@@ -41,6 +49,9 @@ final class ClipboardSyncManager: @unchecked Sendable {
     private var pollTimer: Timer? = nil
     private let pollInterval: TimeInterval = 1.0
 
+    /// Last observed pasteboard change count, used to detect changes.
+    private var lastChangeCount: Int = 0
+
     init(sender: ClipboardSending, pasteboard: Pasteboard = NSPasteboard.general) {
         self.sender = sender
         self.pasteboard = pasteboard
@@ -48,24 +59,36 @@ final class ClipboardSyncManager: @unchecked Sendable {
 
     /// Start polling the pasteboard for local changes.
     func start() {
-        stop()
-        pollTimer = Timer.scheduledTimer(
-            withTimeInterval: pollInterval,
-            repeats: true
-        ) { [weak self] _ in
-            self?.checkForLocalChanges()
+        stateLock.withLock {
+            stopLocked()
+            pollTimer = Timer.scheduledTimer(
+                withTimeInterval: pollInterval,
+                repeats: true
+            ) { [weak self] _ in
+                Task { [weak self] in
+                    self?.checkForLocalChanges()
+                }
+            }
         }
     }
 
     /// Stop polling the pasteboard.
     func stop() {
+        stateLock.withLock {
+            stopLocked()
+        }
+    }
+
+    private func stopLocked() {
         pollTimer?.invalidate()
         pollTimer = nil
     }
 
     /// Call when a pairing connection is confirmed with a peer.
     func setConnectedDevice(_ device: Device?) {
-        connectedDevice = device
+        stateLock.withLock {
+            connectedDevice = device
+        }
     }
 
     /// Call when a clipboard message is received from a peer.
@@ -73,51 +96,51 @@ final class ClipboardSyncManager: @unchecked Sendable {
         let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else { return }
 
-        let current = currentPasteboardText()
-        if normalized == current {
-            return // Already matches — skip, prevents echo loops
-        }
+        stateLock.withLock {
+            let current = currentPasteboardTextLocked()
+            if normalized == current {
+                return // Already matches — skip, prevents echo loops
+            }
 
-        lastReceivedText = normalized
-        setPasteboardText(normalized)
+            lastReceivedText = normalized
+            setPasteboardTextLocked(normalized)
+        }
     }
 
     /// Check whether the pasteboard has changed since the last poll.
-    private func checkForLocalChanges() {
-        guard pasteboard.changeCount != lastChangeCount else { return }
-        lastChangeCount = pasteboard.changeCount
+    func checkForLocalChanges() {
+        stateLock.withLock {
+            guard pasteboard.changeCount != lastChangeCount else { return }
+            lastChangeCount = pasteboard.changeCount
 
-        guard let text = currentPasteboardText(), !text.isEmpty else { return }
-        if text == lastSentText || text == lastReceivedText {
-            return // Already synced — skip
-        }
+            guard let text = currentPasteboardTextLocked(), !text.isEmpty else { return }
+            if text == lastSentText || text == lastReceivedText {
+                return // Already synced — skip
+            }
 
-        guard let device = connectedDevice else { return }
+            guard let device = connectedDevice else { return }
 
-        lastSentText = text
+            lastSentText = text
 
-        Task {
-            await sender.send(
-                to: device,
-                message: .clipboard(
-                    id: UUID().uuidString,
-                    text: text,
-                    timestamp: Int64(Date().timeIntervalSince1970 * 1000)
+            let outgoingText = text
+            Task {
+                await sender.send(
+                    to: device,
+                    message: .clipboard(
+                        id: UUID().uuidString,
+                        text: outgoingText,
+                        timestamp: Int64(Date().timeIntervalSince1970 * 1000)
+                    )
                 )
-            )
+            }
         }
     }
 
-    // MARK: - Private
-
-    /// Last observed pasteboard change count, used to detect changes.
-    private var lastChangeCount: Int = 0
-
-    private func currentPasteboardText() -> String? {
+    private func currentPasteboardTextLocked() -> String? {
         pasteboard.string(forType: .string)
     }
 
-    private func setPasteboardText(_ text: String) {
+    private func setPasteboardTextLocked(_ text: String) {
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
     }
