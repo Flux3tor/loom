@@ -116,7 +116,9 @@ class ConnectionManager(private val context: Context) : ClipboardSender {
                                 // Read optional peer response (hello/ack) if any, then close.
                                 try {
                                     val reply = ProtocolCodec.read(tls.inputStream)
-                                    Log.d(TAG, "Received reply: $reply")
+                                    if (reply != null) {
+                                        Log.d(TAG, "Received reply: ${reply::class.simpleName}")
+                                    }
                                 } catch (e: java.io.EOFException) {
                                     // Peer closed without replying — normal for one-way sends.
                                 }

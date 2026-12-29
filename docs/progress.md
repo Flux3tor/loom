@@ -140,8 +140,11 @@
 - Remaining: network sleep/wake reconnect logic, leak checks — deferred to Phase 18 QA / later iteration (require device-level testing).
 - Verified: `./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug` — PASS.
 
-## Phase 12 — Security and privacy review
-- Not started: threat model, key storage review, logging audit, sensitive data handling.
+## Phase 12 — Security and privacy review (in progress)
+- Logging audit: removed sensitive payload content from logcat — `ConnectionManager` now logs only the message type (not the full `ProtocolMessage`), and `MainActivity` logs only the notification id (not app/title).
+- Mutual TLS with fail-closed peer fingerprint pinning already in place (Phases 3–4); device identity keys held in Keychain (macOS) / AndroidKeystore (Android) and never logged.
+- Remaining: written threat model / security model document.
+- Verified: `./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug` — PASS.
 
 ## Phase 13 — Comprehensive testing
 - Protocol serialization/parsing/validation tests pass on both platforms.

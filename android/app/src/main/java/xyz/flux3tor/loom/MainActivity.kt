@@ -99,7 +99,7 @@ class MainActivity : ComponentActivity() {
                 clipboardSync.onIncomingClipboard(message)
             is xyz.flux3tor.loom.networking.ProtocolMessage.Notification ->
                 // Incoming notification from a peer: surface it locally (display UI in a later phase).
-                Log.d(TAG, "Incoming notification: ${message.app} — ${message.title}")
+                Log.d(TAG, "Incoming notification: ${message.id}")
             is xyz.flux3tor.loom.networking.ProtocolMessage.NotificationRemoved ->
                 Log.d(TAG, "Incoming notification removed: ${message.id}")
             else -> {
