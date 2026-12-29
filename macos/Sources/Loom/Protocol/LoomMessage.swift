@@ -6,7 +6,7 @@ struct LoomFrame: Codable, Sendable, Equatable {
     let payload: [String: JSONValue]?
 }
 
-enum LoomMessage: Sendable, Equatable {
+public enum LoomMessage: Sendable, Equatable {
     case hello(name: String, capabilities: [String])
     case ping
     case pong

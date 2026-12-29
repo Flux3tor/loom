@@ -4,7 +4,7 @@ import Foundation
 ///
 /// A pairing session is short-lived and expires if not confirmed. Cancellation
 /// or expiry discards all transient state — no partial trust is ever persisted.
-final class PairingSession: @unchecked Sendable {
+public final class PairingSession: @unchecked Sendable {
 
     enum Status: String, Codable, Sendable {
         case initiated      // session created, awaiting peer contact
@@ -15,7 +15,7 @@ final class PairingSession: @unchecked Sendable {
         case failed         // fingerprint mismatch or other error
     }
 
-    let id: UUID
+    public let id: UUID
     let peerName: String
     let peerAddress: String?
     let createdAt: Date
@@ -69,7 +69,7 @@ final class PairingSession: @unchecked Sendable {
     }
 }
 
-enum PairingError: LocalizedError, Sendable {
+public enum PairingError: LocalizedError, Sendable {
     case invalidState
     case invalidFingerprint
     case alreadyPaired
@@ -78,7 +78,7 @@ enum PairingError: LocalizedError, Sendable {
     case sessionExpired
     case fingerprintMismatch
 
-    var errorDescription: String? {
+    public var errorDescription: String? {
         switch self {
         case .invalidState: return "Pairing session is not in a confirmable state"
         case .invalidFingerprint: return "Invalid peer fingerprint"

@@ -1,8 +1,11 @@
 package xyz.flux3tor.loom
 
 import android.os.Bundle
+import android.util.Log
 import xyz.flux3tor.loom.networking.ClipboardSyncManager
 import xyz.flux3tor.loom.networking.ConnectionManager
+import xyz.flux3tor.loom.networking.NotificationSyncHolder
+import xyz.flux3tor.loom.networking.NotificationSyncManager
 import xyz.flux3tor.loom.ui.components.PairingDialog
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -26,8 +29,11 @@ private val Foreground = Color(0xFFF5F5F5)
 
 class MainActivity : ComponentActivity() {
 
+    private val TAG = "loom.main"
+
     private lateinit var connectionManager: ConnectionManager
     private lateinit var clipboardSync: ClipboardSyncManager
+    private lateinit var notificationSync: NotificationSyncManager
     private var showPairing by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -39,6 +45,9 @@ class MainActivity : ComponentActivity() {
             clipboard = ClipboardSyncManager.RealClipboard(this),
             sender = connectionManager,
         )
+
+        notificationSync = NotificationSyncManager(sender = connectionManager)
+        NotificationSyncHolder.instance = notificationSync
 
         // Start accepting incoming peer connections.
         connectionManager.startServer { message ->
@@ -60,6 +69,7 @@ class MainActivity : ComponentActivity() {
                 LoomApp(
                     connectionManager = connectionManager,
                     clipboardSync = clipboardSync,
+                    notificationSync = notificationSync,
                     showPairing = showPairing,
                     onShowPairingChange = { showPairing = it },
                     onPair = { showPairing = true }
@@ -77,8 +87,13 @@ class MainActivity : ComponentActivity() {
         when (message) {
             is xyz.flux3tor.loom.networking.ProtocolMessage.Clipboard ->
                 clipboardSync.onIncomingClipboard(message)
+            is xyz.flux3tor.loom.networking.ProtocolMessage.Notification ->
+                // Incoming notification from a peer: surface it locally (display UI in a later phase).
+                Log.d(TAG, "Incoming notification: ${message.app} — ${message.title}")
+            is xyz.flux3tor.loom.networking.ProtocolMessage.NotificationRemoved ->
+                Log.d(TAG, "Incoming notification removed: ${message.id}")
             else -> {
-                // Other message types (notification, etc.) handled in later phases.
+                // Other message types handled in later phases.
             }
         }
     }
@@ -88,6 +103,7 @@ class MainActivity : ComponentActivity() {
 fun LoomApp(
     connectionManager: ConnectionManager,
     clipboardSync: ClipboardSyncManager,
+    notificationSync: NotificationSyncManager,
     showPairing: Boolean,
     onShowPairingChange: (Boolean) -> Unit,
     onPair: () -> Unit
@@ -152,7 +168,9 @@ fun LoomApp(
     if (showPairing) {
         PairingDialog(
             onDismiss = { onShowPairingChange(false) },
-            connectionManager = connectionManager
+            connectionManager = connectionManager,
+            clipboardSync = clipboardSync,
+            notificationSync = notificationSync
         )
     }
 }

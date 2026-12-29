@@ -3,7 +3,7 @@ import Security
 import Network
 import CryptoKit
 
-enum DeviceIdentityError: LocalizedError, Sendable {
+public enum DeviceIdentityError: LocalizedError, Sendable {
     case keyGenerationFailed(OSStatus)
     case certificateCreationFailed(String)
     case identityCreationFailed(OSStatus)
@@ -13,7 +13,7 @@ enum DeviceIdentityError: LocalizedError, Sendable {
     case invalidFingerprint(String)
     case peerNotTrusted(String)
 
-    var errorDescription: String? {
+    public var errorDescription: String? {
         switch self {
         case .keyGenerationFailed(let status):
             return "Key generation failed (\(status))"
@@ -35,9 +35,9 @@ enum DeviceIdentityError: LocalizedError, Sendable {
     }
 }
 
-final class DeviceIdentity: @unchecked Sendable {
+public final class DeviceIdentity: @unchecked Sendable {
 
-    static let shared: DeviceIdentity = {
+    public static let shared: DeviceIdentity = {
         do {
             return try DeviceIdentity()
         } catch {
@@ -101,11 +101,11 @@ final class DeviceIdentity: @unchecked Sendable {
         return queue.sync { _trustedPeers.contains(normalized) }
     }
 
-    var localFingerprint: String {
+    public var localFingerprint: String {
         queue.sync { _fingerprint }
     }
 
-    var trustedPeerFingerprints: Set<String> {
+    public var trustedPeerFingerprints: Set<String> {
         queue.sync { _trustedPeers }
     }
 
@@ -320,7 +320,7 @@ final class DeviceIdentity: @unchecked Sendable {
 
     // MARK: - Helpers
 
-    static func normalizeFingerprint(_ fingerprint: String) throws -> String {
+    public static func normalizeFingerprint(_ fingerprint: String) throws -> String {
         let cleaned = fingerprint
             .replacingOccurrences(of: ":", with: "")
             .replacingOccurrences(of: "-", with: "")
@@ -338,7 +338,7 @@ final class DeviceIdentity: @unchecked Sendable {
         return cleaned
     }
 
-    static func formatFingerprint(_ hex: String) -> String {
+    public static func formatFingerprint(_ hex: String) -> String {
         let cleaned = hex.replacingOccurrences(of: ":", with: "").lowercased()
         guard cleaned.count == 64 else { return cleaned }
         return stride(from: 0, to: cleaned.count, by: 2)

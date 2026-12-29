@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import Combine
+import UserNotifications
 import loom
 
 @main
@@ -21,6 +22,49 @@ final class loomViewModel: ObservableObject {
 
     init() {
         self.clipboardSync = ClipboardSyncManager(sender: connectionManager)
+    }
+}
+
+/// Posts and removes local macOS notifications for mirrored peer notifications.
+@MainActor
+final class LoomNotificationCenter {
+    static let shared = LoomNotificationCenter()
+    private let center = UNUserNotificationCenter.current()
+    private var authorized = false
+
+    private init() {}
+
+    /// Display a mirrored notification, or dismiss one, on the local Mac.
+    func deliver(_ message: LoomMessage) async {
+        switch message {
+        case .notification(let id, let app, let title, let body, _):
+            await ensureAuthorized()
+            let content = UNMutableNotificationContent()
+            content.title = app
+            content.subtitle = title
+            content.body = body.isEmpty ? title : body
+            content.sound = .default
+            let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
+            try? await center.add(request)
+        case .notificationRemoved(let id):
+            center.removeDeliveredNotifications(withIdentifiers: [id])
+        default:
+            break
+        }
+    }
+
+    private func ensureAuthorized() async {
+        guard !authorized else { return }
+        let settings = await center.notificationSettings()
+        guard settings.authorizationStatus == .notDetermined else {
+            authorized = true
+            return
+        }
+        do {
+            authorized = try await center.requestAuthorization(options: [.alert, .sound])
+        } catch {
+            authorized = false
+        }
     }
 }
 
@@ -71,6 +115,13 @@ struct loomMenuView: View {
             // Route incoming clipboard messages from peers to the local sync manager.
             model.connectionManager.onClipboardReceived = { [weak model] text in
                 model?.clipboardSync.onIncomingClipboard(text: text)
+            }
+
+            // Display incoming notifications from peers as local macOS notifications.
+            model.connectionManager.onNotificationReceived = { [weak model] message in
+                Task { @MainActor in
+                    await LoomNotificationCenter.shared.deliver(message)
+                }
             }
         }
         .popover(isPresented: $model.showPairing) {

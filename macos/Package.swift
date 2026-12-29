@@ -9,7 +9,7 @@ let package = Package(
     ],
     products: [
         .library(name: "loom", targets: ["loom"]),
-        .executable(name: "loom", targets: ["LoomUI"])
+        .executable(name: "LoomUI", targets: ["LoomUI"])
     ],
     targets: [
         .target(

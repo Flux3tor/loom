@@ -84,8 +84,30 @@
   parameters.
 
 ## Phase 7 — Notify (notification mirroring)
-- Not started: Android NotificationListenerService, macOS UNUserNotificationCenter,
-  app filters, sensitive-content protection.
+- Android: `NotificationListenerService.kt` — listens for posted/removed notifications via
+  `NotificationListenerService`, forwards to peers over the mutual-TLS channel via
+  `NotificationSyncManager` on `Dispatchers.IO`. App name resolved via PackageManager.
+- Android: `NotificationSyncManager.kt` — thread-safe (`ReentrantLock`) notification forwarding
+  with app blocklist (suppress sensitive apps so they never leave the device) and dedupe of
+  posted/removed notification IDs. Injects `ClipboardSender` (`ConnectionManager`) for delivery.
+- Android: `NotificationSyncHolder.kt` — singleton shared between `MainActivity` (owns the
+  sender) and `NotificationSyncListenerService` (system-instantiated).
+- AndroidManifest: `BIND_NOTIFICATION_LISTENER_SERVICE` permission + service declaration.
+- `MainActivity` constructs `NotificationSyncManager`, registers it in the holder, handles
+  incoming `Notification`/`NotificationRemoved` from peers (logs for now; UI surface in a later
+  phase), and wires `notificationSync` into `PairingDialog`/`LoomApp`.
+- `PairingDialog` connects `NotificationSyncManager` to the paired device after confirm.
+- macOS: `ConnectionManager.onNotificationReceived` callback routes incoming
+  `.notification`/`.notificationRemoved` frames to the UI layer.
+- macOS: `LoomNotificationCenter` (`UserNotifications`) posts mirrored peer notifications as local
+  macOS notifications and removes them on `notificationRemoved` (requests authorization on first use).
+- macOS `Loom.swift` wires `onNotificationReceived` → `LoomNotificationCenter.shared.deliver`.
+- Wiring: macOS `PairingView` already accepts `connectionManager`/`clipboardSync` and connects
+  clipboard sync to the paired device after confirmation.
+- Both platforms committed and pushed to `production-readiness`. ✓
+- Verified: Android assembleDebug + testDebugUnitTest + lintDebug PASS. macOS library +
+  executable (`LoomUI`) build cleanly; executable launches. Test target compiles (xctest
+  execution unavailable in Command Line Tools-only env — documented blocker).
 
 ## Phase 8 — Device management
 - Not started: connected/paired device list, rename, disconnect, forget, reconnect,

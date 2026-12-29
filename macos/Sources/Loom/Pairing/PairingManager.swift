@@ -6,9 +6,9 @@ import Foundation
 /// A pairing session is short-lived and must be explicitly confirmed by the
 /// user comparing full SHA-256 fingerprints out of band. Cancellation or
 /// expiry discards all transient state; no partial trust is ever persisted.
-final class PairingManager: @unchecked Sendable {
+public final class PairingManager: @unchecked Sendable {
 
-    static let shared = PairingManager()
+    public static let shared = PairingManager()
 
     private let queue = DispatchQueue(
         label: "xyz.flux3tor.loom.pairing",
@@ -27,13 +27,13 @@ final class PairingManager: @unchecked Sendable {
 
     // MARK: - Local identity
 
-    var localFingerprint: String {
+    public var localFingerprint: String {
         queue.sync { DeviceIdentity.shared.localFingerprint }
     }
 
     // MARK: - Paired devices
 
-    var pairedDevices: [PairedDevice] {
+    public var pairedDevices: [PairedDevice] {
         queue.sync {
             DeviceIdentity.shared.trustedPeerFingerprints.map { fingerprint in
                 PairedDevice(
@@ -54,7 +54,7 @@ final class PairingManager: @unchecked Sendable {
     }
 
     /// Permanently forget / revoke a paired device, removing its trust pin.
-    func forget(_ fingerprint: String) throws {
+    public func forget(_ fingerprint: String) throws {
         let normalized = try DeviceIdentity.normalizeFingerprint(fingerprint)
         try queue.sync(flags: .barrier) {
             try DeviceIdentity.shared.removeTrustedPeer(normalized)
@@ -68,7 +68,7 @@ final class PairingManager: @unchecked Sendable {
     /// Begin a pairing attempt with a discovered peer. Returns the session;
     /// the caller displays `localFingerprint` to the user and collects the
     /// peer's fingerprint for confirmation.
-    func beginPairing(peerName: String, peerAddress: String?) -> PairingSession {
+    public func beginPairing(peerName: String, peerAddress: String?) -> PairingSession {
         let session = PairingSession(
             peerName: peerName,
             peerAddress: peerAddress,
@@ -83,7 +83,7 @@ final class PairingManager: @unchecked Sendable {
 
     /// Called during the TLS pairing handshake once the peer's certificate
     /// fingerprint has been observed.
-    func observePeerFingerprint(sessionId: UUID, fingerprint: String) throws {
+    public func observePeerFingerprint(sessionId: UUID, fingerprint: String) throws {
         let normalized = try DeviceIdentity.normalizeFingerprint(fingerprint)
         try queue.sync(flags: .barrier) {
             guard let session = sessions[sessionId] else {
@@ -102,7 +102,7 @@ final class PairingManager: @unchecked Sendable {
 
     /// User confirms out-of-band that the peer's displayed fingerprint matches
     /// what they see locally. Pins the peer's fingerprint persistently.
-    func confirm(sessionId: UUID, peerFingerprint: String) throws {
+    public func confirm(sessionId: UUID, peerFingerprint: String) throws {
         let normalized = try DeviceIdentity.normalizeFingerprint(peerFingerprint)
 
         try queue.sync(flags: .barrier) {
@@ -158,9 +158,9 @@ final class PairingManager: @unchecked Sendable {
 }
 
 /// A paired (trusted) device.
-struct PairedDevice: Sendable, Equatable {
-    let fingerprint: String
-    let name: String
+public struct PairedDevice: Sendable, Equatable {
+    public let fingerprint: String
+    public let name: String
 }
 
 // MARK: - Persistence

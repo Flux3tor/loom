@@ -3,22 +3,22 @@ import Network
 import Combine
 
 @MainActor
-final class DiscoveryService: ObservableObject {
+public final class DiscoveryService: ObservableObject {
     @Published private(set) var isAdvertising = false
-    @Published private(set) var status = "Stopped"
+    @Published public private(set) var status = "Stopped"
     @Published private(set) var port: UInt16?
 
     private let connectionManager: ConnectionManager
     private var listener: NWListener?
 
-    init(connectionManager: ConnectionManager) {
+    public init(connectionManager: ConnectionManager) {
         self.connectionManager = connectionManager
     }
     private let queue = DispatchQueue(
         label: "xyz.flux3tor.loom.discovery"
     )
 
-    func start() {
+    public func start() {
         guard listener == nil else { return }
 
         do {

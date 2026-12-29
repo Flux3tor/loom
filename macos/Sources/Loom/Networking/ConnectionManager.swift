@@ -4,11 +4,11 @@ import os
 
 /// Abstraction over sending a single protocol message to a peer. Implemented by
 /// `ConnectionManager` in production and by fakes in tests.
-protocol ClipboardSending {
+public protocol ClipboardSending {
     func send(to device: Device, message: LoomMessage) async -> Bool
 }
 
-final class ConnectionManager: Sendable, ClipboardSending {
+public final class ConnectionManager: Sendable, ClipboardSending {
 
     private let queue = DispatchQueue(
         label: "xyz.flux3tor.loom.connection"
@@ -23,6 +23,8 @@ final class ConnectionManager: Sendable, ClipboardSending {
     /// Timeout for connection attempts (seconds).
     private let connectTimeout: TimeInterval = 5
 
+    public init() {}
+
     /// Callback for incoming clipboard messages from peers.
     ///
     /// Set once during setup (before any connections are active). Access is
@@ -32,9 +34,22 @@ final class ConnectionManager: Sendable, ClipboardSending {
         initialState: nil
     )
 
-    var onClipboardReceived: (@Sendable (String) -> Void)? {
+    public var onClipboardReceived: (@Sendable (String) -> Void)? {
         get { clipboardReceivedLock.withLock { $0 } }
         set { clipboardReceivedLock.withLock { $0 = newValue } }
+    }
+
+    /// Callback for incoming notification messages from peers.
+    ///
+    /// Set once during setup. Access is serialized through `notificationReceivedLock`
+    /// so the `Sendable` conformance is sound without `unsafe` annotations.
+    private let notificationReceivedLock = OSAllocatedUnfairLock<(@Sendable (LoomMessage) -> Void)?>(
+        initialState: nil
+    )
+
+    public var onNotificationReceived: (@Sendable (LoomMessage) -> Void)? {
+        get { notificationReceivedLock.withLock { $0 } }
+        set { notificationReceivedLock.withLock { $0 = newValue } }
     }
 
     /// Sends a single protocol message to a peer over a fresh mutual-TLS connection.
@@ -44,7 +59,7 @@ final class ConnectionManager: Sendable, ClipboardSending {
     ///   - device: The resolved peer device (addresses + port).
     ///   - message: The message to send.
     /// - Returns: `true` if the message was sent successfully.
-    func send(to device: Device, message: LoomMessage) async -> Bool {
+    public func send(to device: Device, message: LoomMessage) async -> Bool {
         guard device.isResolved else {
             print("[loom] Cannot send to unresolved device: \(device.name)")
             return false
@@ -154,7 +169,7 @@ final class ConnectionManager: Sendable, ClipboardSending {
     ///   - port: The peer's port.
     ///   - expectedPeerFingerprint: The peer's expected certificate fingerprint.
     /// - Returns: `true` if the pairing handshake completed successfully.
-    func pair(
+    public func pair(
         host: String,
         port: UInt16,
         expectedPeerFingerprint: String
@@ -296,9 +311,13 @@ final class ConnectionManager: Sendable, ClipboardSending {
             // Inbound clipboard content from a paired peer — route to the UI layer.
             onClipboardReceived?(text)
 
-        case .notification, .notificationRemoved:
-            // Application data is routed to higher layers once pairing exists.
-            break
+        case let .notification(id, app, title, body, timestamp):
+            // Inbound notification from a paired peer — route to the UI layer for display.
+            onNotificationReceived?(.notification(id: id, app: app, title: title, body: body, timestamp: timestamp))
+
+        case let .notificationRemoved(id):
+            // Inbound dismissal from a paired peer — route to the UI layer.
+            onNotificationReceived?(.notificationRemoved(id: id))
         }
     }
 

@@ -4,7 +4,7 @@ import os
 
 /// Abstraction over `NSPasteboard` so the sync logic is unit-testable without
 /// touching the user's real system pasteboard.
-protocol Pasteboard {
+public protocol Pasteboard {
     var changeCount: Int { get }
     func string(forType: NSPasteboard.PasteboardType) -> String?
     @discardableResult
@@ -29,7 +29,7 @@ extension NSPasteboard: Pasteboard {}
  * concurrent use from the main actor (UI callbacks), timer callbacks, and
  * networking callbacks without requiring `@unchecked Sendable`.
  */
-final class ClipboardSyncManager: @unchecked Sendable {
+public final class ClipboardSyncManager: @unchecked Sendable {
 
     private let pasteboard: Pasteboard
     private let sender: ClipboardSending
@@ -52,13 +52,13 @@ final class ClipboardSyncManager: @unchecked Sendable {
     /// Last observed pasteboard change count, used to detect changes.
     private var lastChangeCount: Int = 0
 
-    init(sender: ClipboardSending, pasteboard: Pasteboard = NSPasteboard.general) {
+    public init(sender: ClipboardSending, pasteboard: Pasteboard = NSPasteboard.general) {
         self.sender = sender
         self.pasteboard = pasteboard
     }
 
     /// Start polling the pasteboard for local changes.
-    func start() {
+    public func start() {
         stateLock.withLock {
             stopLocked()
             pollTimer = Timer.scheduledTimer(
@@ -73,7 +73,7 @@ final class ClipboardSyncManager: @unchecked Sendable {
     }
 
     /// Stop polling the pasteboard.
-    func stop() {
+    public func stop() {
         stateLock.withLock {
             stopLocked()
         }
@@ -85,14 +85,14 @@ final class ClipboardSyncManager: @unchecked Sendable {
     }
 
     /// Call when a pairing connection is confirmed with a peer.
-    func setConnectedDevice(_ device: Device?) {
+    public func setConnectedDevice(_ device: Device?) {
         stateLock.withLock {
             connectedDevice = device
         }
     }
 
     /// Call when a clipboard message is received from a peer.
-    func onIncomingClipboard(text: String) {
+    public func onIncomingClipboard(text: String) {
         let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else { return }
 
@@ -108,7 +108,7 @@ final class ClipboardSyncManager: @unchecked Sendable {
     }
 
     /// Check whether the pasteboard has changed since the last poll.
-    func checkForLocalChanges() {
+    public func checkForLocalChanges() {
         stateLock.withLock {
             guard pasteboard.changeCount != lastChangeCount else { return }
             lastChangeCount = pasteboard.changeCount
