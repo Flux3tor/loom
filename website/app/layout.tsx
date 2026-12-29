@@ -25,6 +25,11 @@ export const metadata: Metadata = {
     "notification mirroring",
     "open source",
   ],
+  openGraph: {
+    type: "website",
+    locale: "en_US",
+    siteName: "loom",
+  },
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

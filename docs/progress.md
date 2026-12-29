@@ -166,9 +166,11 @@
   (Command Line Tools only — documented blocker); library + LoomUI executable build cleanly
   and the executable launches.
 
-## Phase 16 — Website
-- Baseline build passes. Existing landing page preserved; not yet updated with release
-  truthfulness, screenshots, FAQ, OG metadata.
+## Phase 16 — Website (complete where tooling allows)
+- `layout.tsx` — added formal `openGraph` metadata (type: website, locale en_US, siteName loom) alongside existing `title`/`description`/`keywords`.
+- Existing landing page (features, privacy, FAQ, GitHub links, "Currently in development" banner) preserved and verified.
+- Release truthfulness (screenshots, download links) remains pending: no Android device visible via ADB for screenshots, and no signed release artifacts yet.
+- Verified: `npm ci && npm run lint && npm run build` — PASS.
 
 ## Phase 17 — Documentation
 - architecture.md, roadmap.md, progress.md written.
