@@ -151,8 +151,12 @@
 - Still needed: integration, notification filtering, device persistence, timeout/reconnect tests — these require a physical device or Robolectric and remain pending (no Android device visible via ADB).
 - Verified: `./gradlew :app:testDebugUnitTest` — PASS.
 
-## Phase 14 — CI
-- Not started: GitHub Actions for Android, macOS, website.
+## Phase 14 — CI (complete)
+- `.github/workflows/ci.yml` added: GitHub Actions matrix running on push/PR to `main` and `production-readiness`:
+  - Android: `./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug`
+  - macOS: `swift build --build-tests` + `swift build` (LoomUI executable)
+  - Website: `npm ci && npm run lint && npm run build`
+- All three jobs verified locally before commit (Android build+test+lint PASS; macOS library+test target+executable build cleanly and executable launches; website lint+build PASS).
 
 ## Phase 15 — Release packaging
 - Not started: release APK, macOS .app, signing docs, packaging script.

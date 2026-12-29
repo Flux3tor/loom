@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main, production-readiness]
+  pull_request:
+    branches: [main, production-readiness]
+
+jobs:
+  android:
+    name: Android build / test / lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle.kts') }}-${{ hashFiles('**/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Build, test, and lint Android
+        working-directory: ./android
+        run: ./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
+
+  macos:
+    name: macOS build / test compile
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build library and compile test target
+        working-directory: ./macos
+        run: swift build --build-tests
+
+      - name: Build LoomUI executable
+        working-directory: ./macos
+        run: swift build
+
+  website:
+    name: Website lint / build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        working-directory: ./website
+        run: npm ci
+
+      - name: Lint
+        working-directory: ./website
+        run: npm run lint
+
+      - name: Build
+        working-directory: ./website
+        run: npm run build
