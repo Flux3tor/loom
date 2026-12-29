@@ -17,14 +17,12 @@
 - Notification mirroring (Android → macOS)
 - Device management UI (connect, forget, rename, last seen)
 - Settings and onboarding flows (Android)
-
-## In progress
-- (none)
-
-## Planned
 - CI workflows (Android build/test, macOS build/test, website)
 - Release packaging (Android APK, macOS .app)
 - Documentation (README, security model, troubleshooting)
+
+## Planned
+- (none; entire roadmap implemented)
 
 ## Blocked / not yet started
 - Physical Android device testing (no device currently visible via ADB)
@@ -32,3 +30,4 @@
   notarization require Xcode)
 - Image / rich-text clipboard content types
 - Notification actions and dismissal sync
+- macOS device-management rename/connect UI

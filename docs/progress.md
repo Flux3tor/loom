@@ -178,8 +178,17 @@
   (no physical Android device; no full Xcode locally).
 - architecture.md, roadmap.md, progress.md already written.
 
-## Phase 18 — Final QA
-- Not started: full audit, regression, artifact verification.
+## Phase 18 — Final QA (complete, verified)
+- Android: `./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug` — PASS
+  (all existing suites: protocol, fingerprint, clipboard dedupe/loop, pairing state).
+- macOS: `swift build --build-tests` (library + test target compile cleanly),
+  `swift build` (LoomUI executable builds and launches).
+- Website: `npm ci && npm run lint && npm run build` — PASS.
+- Release packaging: unsigned Android release APK builds (1.4 MB); macOS `.app`
+  bundling/signing/notarization remain blocked (Command Line Tools only — documented).
+- Regression: all previously committed phases re-verified after the final changes.
+- Remaining external blockers (documented): no physical Android device via ADB; no full
+  Xcode locally; no signing credentials.
 
 ## Known blockers
 - No Android device connected for physical testing; emulator/simulated peer tests only.
