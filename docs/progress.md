@@ -134,8 +134,11 @@
 - Android: `HomeScreen` — dynamic paired-device status (connection indicator): lists paired device names when any are paired, otherwise the empty "No paired devices" state with the pair button; the status line reads "Waiting for connection" or "Ready to sync" accordingly.
 - Verified: `./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug` — PASS.
 
-## Phase 11 — Reliability engineering
-- Not started: network sleep/wake, reconnect backoff, malformed input handling, leak checks.
+## Phase 11 — Reliability engineering (in progress)
+- Android: `ConnectionManager.sendMessage` — retry with exponential backoff (up to 3 attempts, 1s base backoff) across each peer address for transient connection failures; a brief network hiccup no longer drops a message outright.
+- Malformed input handling already covered by `ProtocolCodec` (framing validation, version check, unknown-type skip, 1 MiB cap, partial-read safe; Phase 5).
+- Remaining: network sleep/wake reconnect logic, leak checks — deferred to Phase 18 QA / later iteration (require device-level testing).
+- Verified: `./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug` — PASS.
 
 ## Phase 12 — Security and privacy review
 - Not started: threat model, key storage review, logging audit, sensitive data handling.

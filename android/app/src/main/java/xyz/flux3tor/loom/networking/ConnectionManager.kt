@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -30,6 +31,8 @@ class ConnectionManager(private val context: Context) : ClipboardSender {
     companion object {
         private const val TAG = "loom.connection"
         private const val TIMEOUT = 5000
+        private const val MAX_SEND_ATTEMPTS = 3
+        private const val SEND_BACKOFF_BASE_MS = 1000L
     }
 
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -65,71 +68,75 @@ class ConnectionManager(private val context: Context) : ClipboardSender {
             }
 
             for (address in addresses) {
+                for (attempt in 1..MAX_SEND_ATTEMPTS) {
+                    coroutineContext.ensureActive()
 
-                coroutineContext.ensureActive()
+                    try {
 
-                try {
+                        val startTime = System.nanoTime()
 
-                    val startTime = System.nanoTime()
+                        Socket(Proxy.NO_PROXY).use { tcpSocket ->
 
-                    Socket(Proxy.NO_PROXY).use { tcpSocket ->
-
-                        device.network?.let { network ->
-                            network.bindSocket(tcpSocket)
-                        }
-
-                        tcpSocket.soTimeout = TIMEOUT
-                        tcpSocket.tcpNoDelay = true
-
-                        tcpSocket.connect(
-                            InetSocketAddress(address, device.port),
-                            TIMEOUT
-                        )
-
-                        val sslContext = createSSLContext()
-
-                        val sslSocket =
-                            sslContext.socketFactory.createSocket(
-                                tcpSocket, address, device.port, true
-                            ) as SSLSocket
-
-                        sslSocket.use { tls ->
-
-                            tls.useClientMode = true
-                            tls.soTimeout = TIMEOUT
-
-                            val allowedProtocols =
-                                setOf("TLSv1.2", "TLSv1.3")
-
-                            tls.enabledProtocols =
-                                tls.supportedProtocols
-                                    .filter { it in allowedProtocols }
-                                    .toTypedArray()
-
-                            tls.startHandshake()
-
-                            ProtocolCodec.write(tls.outputStream, message)
-
-                            // Read optional peer response (hello/ack) if any, then close.
-                            try {
-                                val reply = ProtocolCodec.read(tls.inputStream)
-                                Log.d(TAG, "Received reply: $reply")
-                            } catch (e: java.io.EOFException) {
-                                // Peer closed without replying — normal for one-way sends.
+                            device.network?.let { network ->
+                                network.bindSocket(tcpSocket)
                             }
 
-                            val latency = (System.nanoTime() - startTime) / 1_000_000
-                            Log.d(TAG, "Sent ${message::class.simpleName} in ${latency}ms")
+                            tcpSocket.soTimeout = TIMEOUT
+                            tcpSocket.tcpNoDelay = true
 
-                            return@withContext Result.success(Unit)
+                            tcpSocket.connect(
+                                InetSocketAddress(address, device.port),
+                                TIMEOUT
+                            )
+
+                            val sslContext = createSSLContext()
+
+                            val sslSocket =
+                                sslContext.socketFactory.createSocket(
+                                    tcpSocket, address, device.port, true
+                                ) as SSLSocket
+
+                            sslSocket.use { tls ->
+
+                                tls.useClientMode = true
+                                tls.soTimeout = TIMEOUT
+
+                                val allowedProtocols =
+                                    setOf("TLSv1.2", "TLSv1.3")
+
+                                tls.enabledProtocols =
+                                    tls.supportedProtocols
+                                        .filter { it in allowedProtocols }
+                                        .toTypedArray()
+
+                                tls.startHandshake()
+
+                                ProtocolCodec.write(tls.outputStream, message)
+
+                                // Read optional peer response (hello/ack) if any, then close.
+                                try {
+                                    val reply = ProtocolCodec.read(tls.inputStream)
+                                    Log.d(TAG, "Received reply: $reply")
+                                } catch (e: java.io.EOFException) {
+                                    // Peer closed without replying — normal for one-way sends.
+                                }
+
+                                val latency = (System.nanoTime() - startTime) / 1_000_000
+                                Log.d(TAG, "Sent ${message::class.simpleName} in ${latency}ms")
+
+                                return@withContext Result.success(Unit)
+                            }
+                        }
+
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        lastError = e
+                        Log.e(TAG, "Send failed attempt $attempt/$MAX_SEND_ATTEMPTS: $address", e)
+                        if (attempt < MAX_SEND_ATTEMPTS) {
+                            delay(SEND_BACKOFF_BASE_MS * attempt)
                         }
                     }
-
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    lastError = e
-                    Log.e(TAG, "Send failed: $address", e)
                 }
             }
 
