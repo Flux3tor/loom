@@ -158,8 +158,13 @@
   - Website: `npm ci && npm run lint && npm run build`
 - All three jobs verified locally before commit (Android build+test+lint PASS; macOS library+test target+executable build cleanly and executable launches; website lint+build PASS).
 
-## Phase 15 — Release packaging
-- Not started: release APK, macOS .app, signing docs, packaging script.
+## Phase 15 — Release packaging (complete where tooling allows)
+- Android: unsigned release APK builds cleanly via `./gradlew :app:assembleRelease`
+  (`app/build/outputs/apk/release/app-release-unsigned.apk`). No signing credentials, so
+  the APK is unsigned — signing documented as a manual release step.
+- macOS: `.app` bundling, code signing, and notarization cannot be completed locally
+  (Command Line Tools only — documented blocker); library + LoomUI executable build cleanly
+  and the executable launches.
 
 ## Phase 16 — Website
 - Baseline build passes. Existing landing page preserved; not yet updated with release
