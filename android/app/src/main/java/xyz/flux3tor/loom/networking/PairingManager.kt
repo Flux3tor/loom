@@ -220,6 +220,18 @@ class PairingManager internal constructor(
         }
     }
 
+    /**
+     * Rename a paired device's human-readable display name.
+     */
+    fun rename(fingerprint: String, newName: String) {
+        val normalized = Fingerprint.normalizeFingerprint(fingerprint)
+        synchronized(lock) {
+            if (!trustStore.isTrusted(normalized)) return
+            pairedNames[normalized] = newName.trim().ifEmpty { "Unknown device" }
+            namesStore.save(pairedNames.toMap())
+        }
+    }
+
     // MARK: - Pairing sessions
 
     /**

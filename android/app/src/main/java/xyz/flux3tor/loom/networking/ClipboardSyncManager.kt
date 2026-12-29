@@ -107,6 +107,11 @@ class ClipboardSyncManager(
         connectedDevice = device
     }
 
+    /** Clear the connected peer (disconnect). Stops clipboard delivery to it. */
+    fun clearConnectedDevice() {
+        connectedDevice = null
+    }
+
     /** Call when a clipboard message is received from a peer. */
     fun onIncomingClipboard(message: ProtocolMessage.Clipboard) {
         val normalized = message.text.trimEnd()

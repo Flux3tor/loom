@@ -34,6 +34,16 @@ class NotificationSyncManager(private val sender: ClipboardSender) {
         }
     }
 
+    /// Clear the connected peer (disconnect). Stops notification delivery to it.
+    fun clearConnectedDevice() {
+        stateLock.lock()
+        try {
+            connectedDevice = null
+        } finally {
+            stateLock.unlock()
+        }
+    }
+
     /// Add a package to the blocklist. Notifications from this app are dropped.
     fun addBlockedPackage(packageName: String) {
         stateLock.lock()

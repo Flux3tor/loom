@@ -6,6 +6,7 @@ import xyz.flux3tor.loom.networking.ClipboardSyncManager
 import xyz.flux3tor.loom.networking.ConnectionManager
 import xyz.flux3tor.loom.networking.NotificationSyncHolder
 import xyz.flux3tor.loom.networking.NotificationSyncManager
+import xyz.flux3tor.loom.ui.components.DeviceScreen
 import xyz.flux3tor.loom.ui.components.PairingDialog
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -35,6 +36,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var clipboardSync: ClipboardSyncManager
     private lateinit var notificationSync: NotificationSyncManager
     private var showPairing by mutableStateOf(false)
+    private var showDevices by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -72,6 +74,8 @@ class MainActivity : ComponentActivity() {
                     notificationSync = notificationSync,
                     showPairing = showPairing,
                     onShowPairingChange = { showPairing = it },
+                    showDevices = showDevices,
+                    onShowDevicesChange = { showDevices = it },
                     onPair = { showPairing = true }
                 )
             }
@@ -106,6 +110,8 @@ fun LoomApp(
     notificationSync: NotificationSyncManager,
     showPairing: Boolean,
     onShowPairingChange: (Boolean) -> Unit,
+    showDevices: Boolean,
+    onShowDevicesChange: (Boolean) -> Unit,
     onPair: () -> Unit
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
@@ -151,12 +157,21 @@ fun LoomApp(
                 0 -> HomeScreen(
                     onPair = onPair
                 )
-                1 -> EmptyScreen(
-                    title = "Devices",
-                    description = "No paired devices yet.",
-                    buttonText = "Pair a device",
-                    onClick = { onShowPairingChange(true) }
-                )
+                1 -> if (showDevices) {
+                    DeviceScreen(
+                        connectionManager = connectionManager,
+                        clipboardSync = clipboardSync,
+                        notificationSync = notificationSync,
+                        onDismiss = { onShowDevicesChange(false) }
+                    )
+                } else {
+                    EmptyScreen(
+                        title = "Devices",
+                        description = "No paired devices yet.",
+                        buttonText = "Pair a device",
+                        onClick = { onShowDevicesChange(true) }
+                    )
+                }
                 2 -> EmptyScreen(
                     title = "History",
                     description = "Your clipboard history will appear here."

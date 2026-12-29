@@ -12,14 +12,14 @@
 - Protocol unit tests on Android and macOS
 - Production per-install device identity (Android Keystore / macOS Keychain)
 - Peer certificate fingerprint pinning replacing the dev hardcoded fingerprint
-
-## In progress
 - Secure pairing workflow with out-of-band fingerprint verification
 - Clipboard synchronization (text)
 - Notification mirroring (Android → macOS)
 
-## Planned
+## In progress
 - Device management UI (connect, forget, rename, last seen)
+
+## Planned
 - Settings and onboarding flows on both platforms
 - CI workflows (Android build/test, macOS build/test, website)
 - Release packaging (Android APK, macOS .app)

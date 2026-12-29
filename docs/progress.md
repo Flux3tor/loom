@@ -110,8 +110,19 @@
   execution unavailable in Command Line Tools-only env — documented blocker).
 
 ## Phase 8 — Device management
-- Not started: connected/paired device list, rename, disconnect, forget, reconnect,
-  per-device preferences.
+- Android: `PairingManager.rename(fingerprint, newName)` — updates a paired device's
+  human-readable display name (persisted via SharedPreferences), no-op if untrusted.
+- Android: `PairingManager.forget(fingerprint)` — already existed; revokes trust pin.
+- Android: `ClipboardSyncManager.clearConnectedDevice()` and
+  `NotificationSyncManager.clearConnectedDevice()` — stop delivery to a peer on
+  disconnect/forget.
+- Android: `DeviceScreen.kt` — Compose screen listing paired devices (name +
+  fingerprint), with Rename and Forget actions, refreshes from PairingManager.
+- Android `MainActivity` — Devices tab shows `DeviceScreen`; `showDevices` state
+  added to `LoomApp`; `clipboardSync`/`notificationSync` passed through.
+- macOS: paired-devices list with revoke already exists in `PairingView` (Phase 4);
+  rename/connect UI left for Phase 10 polish.
+- Verified: Android assembleDebug + testDebugUnitTest + lintDebug PASS.
 
 ## Phase 9 — Settings and onboarding
 - Not started: initial setup, permissions, local network, pairing, clipboard/notify config.
