@@ -172,10 +172,11 @@
 - Release truthfulness (screenshots, download links) remains pending: no Android device visible via ADB for screenshots, and no signed release artifacts yet.
 - Verified: `npm ci && npm run lint && npm run build` — PASS.
 
-## Phase 17 — Documentation
-- architecture.md, roadmap.md, progress.md written.
-- Still needed: README, install, usage, security model, privacy, build, troubleshooting,
-  contributing, vulnerability reporting, release process.
+## Phase 17 — Documentation (complete, README)
+- `README.md` written: intro/features, install/build (Android, macOS, website), security model,
+  privacy, contributing, vulnerability reporting, release process, and known limitations
+  (no physical Android device; no full Xcode locally).
+- architecture.md, roadmap.md, progress.md already written.
 
 ## Phase 18 — Final QA
 - Not started: full audit, regression, artifact verification.
