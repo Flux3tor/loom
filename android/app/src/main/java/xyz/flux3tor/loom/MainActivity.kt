@@ -1,6 +1,8 @@
 package xyz.flux3tor.loom
 
 import android.os.Bundle
+import xyz.flux3tor.loom.networking.ClipboardSyncManager
+import xyz.flux3tor.loom.networking.ConnectionManager
 import xyz.flux3tor.loom.ui.components.PairingDialog
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -23,9 +25,27 @@ private val Muted = Color(0xFF909090)
 private val Foreground = Color(0xFFF5F5F5)
 
 class MainActivity : ComponentActivity() {
+
+    private lateinit var connectionManager: ConnectionManager
+    private lateinit var clipboardSync: ClipboardSyncManager
+    private var showPairing by mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+
+        connectionManager = ConnectionManager(this)
+        clipboardSync = ClipboardSyncManager(
+            clipboard = ClipboardSyncManager.RealClipboard(this),
+            sender = connectionManager,
+        )
+
+        // Start accepting incoming peer connections.
+        connectionManager.startServer { message ->
+            handleIncomingMessage(message)
+        }
+
+        clipboardSync.start()
 
         setContent {
             MaterialTheme(
@@ -37,16 +57,42 @@ class MainActivity : ComponentActivity() {
                     onSurface = Foreground
                 )
             ) {
-                LoomApp()
+                LoomApp(
+                    connectionManager = connectionManager,
+                    clipboardSync = clipboardSync,
+                    showPairing = showPairing,
+                    onShowPairingChange = { showPairing = it },
+                    onPair = { showPairing = true }
+                )
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        clipboardSync.stop()
+    }
+
+    private fun handleIncomingMessage(message: xyz.flux3tor.loom.networking.ProtocolMessage) {
+        when (message) {
+            is xyz.flux3tor.loom.networking.ProtocolMessage.Clipboard ->
+                clipboardSync.onIncomingClipboard(message)
+            else -> {
+                // Other message types (notification, etc.) handled in later phases.
             }
         }
     }
 }
 
 @Composable
-fun LoomApp() {
+fun LoomApp(
+    connectionManager: ConnectionManager,
+    clipboardSync: ClipboardSyncManager,
+    showPairing: Boolean,
+    onShowPairingChange: (Boolean) -> Unit,
+    onPair: () -> Unit
+) {
     var selectedTab by remember { mutableIntStateOf(0) }
-    var showPairing by remember { mutableStateOf(false) }
 
     val tabs = listOf("Home", "Devices", "History")
 
@@ -87,13 +133,13 @@ fun LoomApp() {
         ) {
             when (selectedTab) {
                 0 -> HomeScreen(
-                    onPair = { showPairing = true }
+                    onPair = onPair
                 )
                 1 -> EmptyScreen(
                     title = "Devices",
                     description = "No paired devices yet.",
                     buttonText = "Pair a device",
-                    onClick = { showPairing = true }
+                    onClick = { onShowPairingChange(true) }
                 )
                 2 -> EmptyScreen(
                     title = "History",
@@ -105,7 +151,8 @@ fun LoomApp() {
 
     if (showPairing) {
         PairingDialog(
-            onDismiss = { showPairing = false }
+            onDismiss = { onShowPairingChange(false) },
+            connectionManager = connectionManager
         )
     }
 }

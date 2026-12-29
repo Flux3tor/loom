@@ -2,50 +2,47 @@
 
 set -euo pipefail
 
+fail() {
+    printf 'Error: %s\n' "$*" >&2
+    exit 1
+}
+
+[[ "$(uname -s)" == Darwin ]] || fail "The macOS bundle must be built on macOS."
 cd "$(dirname "$0")/.."
 
-APP_NAME="loom"
-APP_DIR="dist/${APP_NAME}.app"
+APP_NAME=loom
+PLIST=Resources/Info.plist
+DIST_DIR="${LOOM_DIST_DIR:-$PWD/dist}"
+SWIFT_ARGS=(--configuration release --scratch-path "${LOOM_SWIFT_SCRATCH_PATH:-$PWD/.build}")
 
-echo "Building loom..."
+plutil -lint "$PLIST"
+EXECUTABLE="$(plutil -extract CFBundleExecutable raw -expect string "$PLIST")"
+[[ "$EXECUTABLE" == "$APP_NAME" ]] || fail "CFBundleExecutable must match the SwiftPM product ($APP_NAME)."
 
-swift build -c release
+printf 'Building %s (release configuration)...\n' "$APP_NAME"
+swift build "${SWIFT_ARGS[@]}" --product "$APP_NAME"
+BIN_DIR="$(swift build "${SWIFT_ARGS[@]}" --show-bin-path)"
+BINARY="$BIN_DIR/$APP_NAME"
+[[ -f "$BINARY" && -x "$BINARY" ]] || fail "SwiftPM executable not found: $BINARY"
 
-BIN_DIR="$(swift build -c release --show-bin-path)"
+# Stage beside the destination. A build, packaging, or signing failure leaves
+# any previous output untouched.
+mkdir -p -- "$DIST_DIR"
+DIST_DIR="$(cd -- "$DIST_DIR" && pwd -P)"
+APP_DIR="$DIST_DIR/$APP_NAME.app"
+STAGE_DIR="$(mktemp -d "$DIST_DIR/.loom-package.XXXXXXXX")"
+trap 'rm -rf -- "$STAGE_DIR"' EXIT
+STAGED_APP="$STAGE_DIR/$APP_NAME.app"
 
-if [ -f "$BIN_DIR/loom" ]; then
-    BINARY="$BIN_DIR/loom"
-elif [ -f "$BIN_DIR/Loom" ]; then
-    BINARY="$BIN_DIR/Loom"
-else
-    echo "Error: loom executable not found."
-    exit 1
-fi
+mkdir -p "$STAGED_APP/Contents/MacOS"
+install -m 755 "$BINARY" "$STAGED_APP/Contents/MacOS/$EXECUTABLE"
+install -m 644 "$PLIST" "$STAGED_APP/Contents/Info.plist"
 
-echo "Packaging application..."
+printf 'Applying ad hoc signature for local testing...\n'
+codesign --force --sign - "$STAGED_APP"
+codesign --verify --strict --all-architectures "$STAGED_APP"
 
-rm -rf "$APP_DIR"
-
-mkdir -p "$APP_DIR/Contents/MacOS"
-mkdir -p "$APP_DIR/Contents/Resources"
-
-cp "$BINARY" "$APP_DIR/Contents/MacOS/loom"
-cp Resources/Info.plist "$APP_DIR/Contents/Info.plist"
-
-chmod +x "$APP_DIR/Contents/MacOS/loom"
-
-echo "Validating Info.plist..."
-
-plutil -lint "$APP_DIR/Contents/Info.plist"
-
-echo "Signing application..."
-
-codesign --force --sign - "$APP_DIR"
-
-echo "Verifying signature..."
-
-codesign --verify --strict "$APP_DIR"
-
-echo ""
-echo "Build successful!"
-echo "Application: $APP_DIR"
+rm -rf -- "$APP_DIR"
+mv -- "$STAGED_APP" "$APP_DIR"
+printf 'Verified local app bundle: %s\n' "$APP_DIR"
+printf 'This build is ad hoc signed; it is not notarized or ready for distribution.\n'

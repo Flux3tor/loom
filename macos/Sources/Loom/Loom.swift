@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import Combine
+import loom
 
 @main
 struct loom: App {
@@ -15,11 +16,23 @@ struct loom: App {
 @MainActor
 final class loomViewModel: ObservableObject {
     @Published var showPairing = false
+    let connectionManager = ConnectionManager()
+    let clipboardSync: ClipboardSyncManager
+
+    init() {
+        self.clipboardSync = ClipboardSyncManager(sender: connectionManager)
+    }
 }
 
 struct loomMenuView: View {
-    @StateObject private var model = loomViewModel()
-    @StateObject private var discovery = DiscoveryService()
+    @StateObject private var model: loomViewModel
+    @StateObject private var discovery: DiscoveryService
+
+    init() {
+        let vm = loomViewModel()
+        _model = StateObject(wrappedValue: vm)
+        _discovery = StateObject(wrappedValue: DiscoveryService(connectionManager: vm.connectionManager))
+    }
 
     private let background = Color(
         red: 0.063,
@@ -53,6 +66,12 @@ struct loomMenuView: View {
         .preferredColorScheme(.dark)
         .onAppear {
             discovery.start()
+            model.clipboardSync.start()
+
+            // Route incoming clipboard messages from peers to the local sync manager.
+            model.connectionManager.onClipboardReceived = { [weak model] text in
+                model?.clipboardSync.onIncomingClipboard(text: text)
+            }
         }
         .popover(isPresented: $model.showPairing) {
             pairingView
@@ -213,7 +232,11 @@ struct loomMenuView: View {
     }
 
     private var pairingView: some View {
-        PairingView(onDismiss: { model.showPairing = false })
+        PairingView(
+            onDismiss: { model.showPairing = false },
+            connectionManager: model.connectionManager,
+            clipboardSync: model.clipboardSync
+        )
     }
 }
 
@@ -222,6 +245,8 @@ struct loomMenuView: View {
 /// presents an out-of-band confirmation step before pinning the peer's trust.
 private struct PairingView: View {
     let onDismiss: () -> Void
+    let connectionManager: ConnectionManager
+    let clipboardSync: ClipboardSyncManager
 
     @State private var peerAddress = ""
     @State private var peerFingerprint = ""
@@ -231,9 +256,8 @@ private struct PairingView: View {
     @State private var showingConfirm = false
     @State private var confirmDeviceName = ""
     @State private var confirmPeerFingerprint = ""
+    @State private var confirmPeerAddress = ""
     @State private var pairingSessionId: UUID?
-
-    private let connectionManager = ConnectionManager()
 
     var body: some View {
         VStack(spacing: 14) {
@@ -452,6 +476,7 @@ private struct PairingView: View {
                 pairingSessionId = session.id
                 confirmDeviceName = "Peer (\(host))"
                 confirmPeerFingerprint = normalizedFp
+                confirmPeerAddress = peerAddress
                 showingConfirm = true
             } else {
                 pairingMessage = "Pairing failed — check address and fingerprint"
@@ -483,10 +508,24 @@ private struct PairingView: View {
 
         showingConfirm = false
         pairingSessionId = nil
+
+        // Connect clipboard sync to the paired device so clipboard messages
+        // can be sent to and received from this peer.
+        let parts = confirmPeerAddress.split(separator: ":")
+        if parts.count == 2, let port = UInt16(parts[1]) {
+            let device = Device(
+                name: confirmDeviceName,
+                addresses: [String(parts[0])],
+                port: port
+            )
+            clipboardSync.setConnectedDevice(device)
+        }
+
         pairingMessage = "Paired with \(confirmDeviceName)"
         pairingError = false
         peerAddress = ""
         peerFingerprint = ""
+        confirmPeerAddress = ""
     }
 }
 

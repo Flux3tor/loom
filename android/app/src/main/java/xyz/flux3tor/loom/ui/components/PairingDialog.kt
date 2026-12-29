@@ -18,6 +18,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import kotlinx.coroutines.launch
+import xyz.flux3tor.loom.networking.ClipboardSyncManager
 import xyz.flux3tor.loom.networking.ConnectionManager
 import xyz.flux3tor.loom.networking.DiscoveryService
 import xyz.flux3tor.loom.networking.Fingerprint
@@ -30,7 +31,11 @@ import xyz.flux3tor.loom.networking.PairingErrorSessionNotFound
 import xyz.flux3tor.loom.networking.PairingSession
 
 @Composable
-fun PairingDialog(onDismiss: () -> Unit) {
+fun PairingDialog(
+    onDismiss: () -> Unit,
+    connectionManager: ConnectionManager,
+    clipboardSync: ClipboardSyncManager? = null
+) {
 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -43,9 +48,7 @@ fun PairingDialog(onDismiss: () -> Unit) {
         DiscoveryService(context)
     }
 
-    val connectionManager = remember {
-        ConnectionManager(context)
-    }
+    val connectionManager = remember { connectionManager }
 
     val devices by discovery.devices.collectAsState()
     val status by discovery.status.collectAsState()
@@ -415,6 +418,10 @@ fun PairingDialog(onDismiss: () -> Unit) {
                                                 connectionSuccess = true
                                                 showingConfirm = false
                                                 pairingSession = null
+
+                                                // Connect clipboard sync to the paired device.
+                                                val pairedDevice = devices.find { it.name == confirmDeviceName }
+                                                clipboardSync?.setConnectedDevice(pairedDevice)
                                             }
                                         } catch (e: PairingErrorAlreadyPaired) {
                                             connectionMessage = "Device is already paired"

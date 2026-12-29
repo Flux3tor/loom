@@ -1,7 +1,14 @@
 import Foundation
 import Network
+import os
 
-final class ConnectionManager: Sendable {
+/// Abstraction over sending a single protocol message to a peer. Implemented by
+/// `ConnectionManager` in production and by fakes in tests.
+protocol ClipboardSending {
+    func send(to device: Device, message: LoomMessage) async -> Bool
+}
+
+final class ConnectionManager: Sendable, ClipboardSending {
 
     private let queue = DispatchQueue(
         label: "xyz.flux3tor.loom.connection"
@@ -15,6 +22,94 @@ final class ConnectionManager: Sendable {
 
     /// Timeout for connection attempts (seconds).
     private let connectTimeout: TimeInterval = 5
+
+    /// Callback for incoming clipboard messages from peers.
+    ///
+    /// Set once during setup (before any connections are active), so concurrent
+    /// access is safe. Marked `unsafe` because all connection state is serialized
+    /// on the private `queue`; the compiler cannot infer that.
+    nonisolated(unsafe) var onClipboardReceived: (@Sendable (String) -> Void)? = nil
+
+    /// Sends a single protocol message to a peer over a fresh mutual-TLS connection.
+    /// Used for clipboard, notification, and other one-way data messages after pairing.
+    ///
+    /// - Parameters:
+    ///   - device: The resolved peer device (addresses + port).
+    ///   - message: The message to send.
+    /// - Returns: `true` if the message was sent successfully.
+    func send(to device: Device, message: LoomMessage) async -> Bool {
+        guard device.isResolved else {
+            print("[loom] Cannot send to unresolved device: \(device.name)")
+            return false
+        }
+
+        let params: NWParameters
+        do {
+            params = try DeviceIdentity.shared.makeTLSParameters()
+        } catch {
+            print("[loom] Failed to create TLS parameters: \(error)")
+            return false
+        }
+
+        return await withCheckedContinuation { continuation in
+            let completed = OSAllocatedUnfairLock(initialState: false)
+
+            let connection = NWConnection(
+                host: NWEndpoint.Host(device.addresses.first ?? ""),
+                port: NWEndpoint.Port(rawValue: device.port)!,
+                using: params
+            )
+
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if !completed.withLock({ $0 }) {
+                        completed.withLock { $0 = true }
+                        do {
+                            let frame = try LoomFrameEncoder.encode(message)
+                            connection.send(
+                                content: frame,
+                                completion: .contentProcessed { error in
+                                    connection.cancel()
+                                    continuation.resume(returning: error == nil)
+                                }
+                            )
+                        } catch {
+                            connection.cancel()
+                            continuation.resume(returning: false)
+                        }
+                    }
+
+                case .failed(let error):
+                    if !completed.withLock({ $0 }) {
+                        completed.withLock { $0 = true }
+                        print("[loom] Send connection failed: \(error)")
+                        continuation.resume(returning: false)
+                    }
+
+                case .cancelled:
+                    if !completed.withLock({ $0 }) {
+                        completed.withLock { $0 = true }
+                        continuation.resume(returning: false)
+                    }
+
+                default:
+                    break
+                }
+            }
+
+            connection.start(queue: queue)
+
+            // Timeout
+            queue.asyncAfter(deadline: .now() + connectTimeout) {
+                if !completed.withLock({ $0 }) {
+                    completed.withLock { $0 = true }
+                    connection.cancel()
+                    continuation.resume(returning: false)
+                }
+            }
+        }
+    }
 
     func accept(_ connection: NWConnection) {
         connection.stateUpdateHandler = { state in
@@ -74,28 +169,28 @@ final class ConnectionManager: Sendable {
         )
 
         return await withCheckedContinuation { continuation in
-            var completed = false
+            let completed = OSAllocatedUnfairLock(initialState: false)
 
             connection.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
-                    if !completed {
-                        completed = true
+                    if !completed.withLock({ $0 }) {
+                        completed.withLock { $0 = true }
                         self.sendHello(on: connection) { success in
                             continuation.resume(returning: success)
                         }
                     }
 
                 case .failed(let error):
-                    if !completed {
-                        completed = true
+                    if !completed.withLock({ $0 }) {
+                        completed.withLock { $0 = true }
                         print("[loom] Pairing connection failed: \(error)")
                         continuation.resume(returning: false)
                     }
 
                 case .cancelled:
-                    if !completed {
-                        completed = true
+                    if !completed.withLock({ $0 }) {
+                        completed.withLock { $0 = true }
                         continuation.resume(returning: false)
                     }
 
@@ -108,8 +203,8 @@ final class ConnectionManager: Sendable {
 
             // Timeout
             queue.asyncAfter(deadline: .now() + connectTimeout) {
-                if !completed {
-                    completed = true
+                if !completed.withLock({ $0 }) {
+                    completed.withLock { $0 = true }
                     connection.cancel()
                     continuation.resume(returning: false)
                 }
@@ -119,7 +214,7 @@ final class ConnectionManager: Sendable {
 
     private func sendHello(
         on connection: NWConnection,
-        completion: @escaping (Bool) -> Void
+        completion: @escaping @Sendable (Bool) -> Void
     ) {
         do {
             let frame = try LoomFrameEncoder.encode(
@@ -146,7 +241,8 @@ final class ConnectionManager: Sendable {
         connection.receive(
             minimumIncompleteLength: 1,
             maximumLength: 65536
-        ) { data, _, isComplete, error in
+        ) { [weak self] data, _, isComplete, error in
+            guard let self else { return }
 
             if let error {
                 print("[loom] Receive error: \(error)")
@@ -189,7 +285,11 @@ final class ConnectionManager: Sendable {
         case .pong:
             break
 
-        case .clipboard, .notification, .notificationRemoved:
+        case let .clipboard(_, text, _):
+            // Inbound clipboard content from a paired peer — route to the UI layer.
+            onClipboardReceived?(text)
+
+        case .notification, .notificationRemoved:
             // Application data is routed to higher layers once pairing exists.
             break
         }

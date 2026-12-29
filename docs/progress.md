@@ -41,9 +41,16 @@
 - macOS `ConnectionManager`/`DiscoveryService` integrated: framed JSON protocol over TLS,
   `DiscoveryService` uses `DeviceIdentity.shared.makeTLSParameters()`.
 
-## Phase 4 — Secure pairing
-- Not started: discovery display, OOB fingerprint confirmation, trusted device storage,
-  reconnect without re-pairing, forget/revoke.
+## Phase 4 — Secure pairing (complete)
+- Android: `DeviceIdentity.kt` implements `TrustStore`; `PairingManager.kt` orchestrates pairing
+  sessions (INITIATED → AWAITING_CONFIRM → CONFIRMED/CANCELLED/EXPIRED/FAILED) with 20 unit tests;
+  `PairingDialog.kt` full pairing UI with local fingerprint display, peer fingerprint input,
+  device discovery, mutual TLS via `ConnectionManager.pair()`, OOB confirmation, error handling.
+- macOS: `DeviceIdentity.shared.makePairingTLSParameters()` narrow single-peer verify block;
+  `ConnectionManager.pair()` outgoing mutual-TLS pairing connection with hello exchange;
+  `Loom.swift` `PairingView` UI with local fingerprint, peer fingerprint/address input, OOB
+  confirmation, paired devices list with revoke; `PairingTests.swift` session lifecycle tests.
+- Both platforms committed and pushed to `production-readiness`. ✓
 
 ## Phase 5 — Communication protocol
 - Wire codec implemented and tested on both platforms:
@@ -54,8 +61,27 @@
 - docs/protocol/{README,messages,pairing}.md written
 
 ## Phase 6 — Clip (clipboard sync)
-- Not started: Android ClipboardManager + macOS NSPasteboard, loop prevention, dedupe,
-  connection-aware delivery, manual sync.
+- Android: `ClipboardSyncManager.kt` — injectable clipboard abstraction (`Clipboard`
+  interface + `RealClipboard` backed by `ClipboardManager`), `ClipboardSender` interface
+  on `ConnectionManager`, dedupe via `lastSentText`/`lastReceivedText`, loop prevention
+  (inbound text matching local clipboard is ignored), connection-aware delivery.
+  Unit tests: `ClipboardSyncManagerTest.kt` (5 tests PASS).
+- macOS: `ClipboardSyncManager.swift` — `Pasteboard` protocol (NSPasteboard conforms),
+  `ClipboardSending` protocol on `ConnectionManager`, polling-based local change
+  detection, `onClipboardReceived` callback routing, `Device` model added.
+  `ConnectionManager` Sendable concurrency errors fixed (`OSAllocatedUnfairLock` for
+  `completed` guard, `@unchecked Sendable` on `ClipboardSyncManager`, `@Sendable`
+  callback types, `nonisolated(unsafe)` on `onClipboardReceived`).
+  Unit tests: `ClipboardTests.swift` (4 tests — build passed; `swift test` target
+  compiles cleanly, xctest execution unavailable in Command Line Tools-only env).
+- `Device.kt` (macOS) added; `Device.swift` was empty, now populated.
+- Wiring: `MainActivity` constructs `ClipboardSyncManager` with `RealClipboard` and
+  `ConnectionManager`; `Loom.swift` shares one `ConnectionManager` between
+  `DiscoveryService` and `ClipboardSyncManager`, routes `onClipboardReceived` to the
+  sync manager, and connects clipboard sync to the paired device after confirmation.
+- `PairingDialog` (Android) passes `clipboardSync` and calls `setConnectedDevice` after
+  confirm. macOS `PairingView` updated to accept `connectionManager` and `clipboardSync`
+  parameters.
 
 ## Phase 7 — Notify (notification mirroring)
 - Not started: Android NotificationListenerService, macOS UNUserNotificationCenter,

@@ -31,3 +31,5 @@ xcuserdata/
 .env
 .env.*
 !.env.example
+
+/dist/
