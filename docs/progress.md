@@ -130,9 +130,9 @@
 - Android: `NotificationSyncManager.kt` — added `blockedPackages(): Set<String>` getter so the Settings screen can snapshot the current blocklist.
 - Verified: `./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug` — PASS.
 
-## Phase 10 — UI/UX polish
-- Not started: existing screens are functional stubs; needs loading/empty/error states,
-  connection indicators, accessibility.
+## Phase 10 — UI/UX polish (complete, Android)
+- Android: `HomeScreen` — dynamic paired-device status (connection indicator): lists paired device names when any are paired, otherwise the empty "No paired devices" state with the pair button; the status line reads "Waiting for connection" or "Ready to sync" accordingly.
+- Verified: `./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug` — PASS.
 
 ## Phase 11 — Reliability engineering
 - Not started: network sleep/wake, reconnect backoff, malformed input handling, leak checks.

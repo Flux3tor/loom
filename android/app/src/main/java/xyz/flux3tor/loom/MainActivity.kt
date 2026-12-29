@@ -6,6 +6,7 @@ import xyz.flux3tor.loom.networking.ClipboardSyncManager
 import xyz.flux3tor.loom.networking.ConnectionManager
 import xyz.flux3tor.loom.networking.NotificationSyncHolder
 import xyz.flux3tor.loom.networking.NotificationSyncManager
+import xyz.flux3tor.loom.networking.PairingManager
 import xyz.flux3tor.loom.ui.components.DeviceScreen
 import xyz.flux3tor.loom.ui.components.PairingDialog
 import xyz.flux3tor.loom.ui.components.SettingsScreen
@@ -20,6 +21,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -207,6 +209,10 @@ fun LoomApp(
 
 @Composable
 fun HomeScreen(onPair: () -> Unit) {
+    val context = LocalContext.current
+    val pairingManager = remember { PairingManager.get(context) }
+    val pairedDevices by remember { mutableStateOf(pairingManager.pairedDevices) }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -238,17 +244,31 @@ fun HomeScreen(onPair: () -> Unit) {
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text(
-                text = "No device connected",
-                fontSize = 18.sp,
-                fontWeight = FontWeight.SemiBold
-            )
+            if (pairedDevices.isEmpty()) {
+                Text(
+                    text = "No paired devices",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
 
-            Text(
-                text = "Pair your Mac to get started.",
-                color = Muted,
-                fontSize = 14.sp
-            )
+                Text(
+                    text = "Pair your Mac to get started.",
+                    color = Muted,
+                    fontSize = 14.sp
+                )
+            } else {
+                Text(
+                    text = "Paired devices",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+
+                Text(
+                    text = pairedDevices.joinToString { it.name },
+                    color = Muted,
+                    fontSize = 14.sp
+                )
+            }
 
             Button(
                 onClick = onPair,
@@ -262,7 +282,7 @@ fun HomeScreen(onPair: () -> Unit) {
                 )
             ) {
                 Text(
-                    text = "+  Pair a device",
+                    text = if (pairedDevices.isEmpty()) "+  Pair a device" else "+  Pair another",
                     fontWeight = FontWeight.Medium
                 )
             }
@@ -304,7 +324,7 @@ fun HomeScreen(onPair: () -> Unit) {
             Spacer(modifier = Modifier.width(8.dp))
 
             Text(
-                text = "Waiting for connection",
+                text = if (pairedDevices.isEmpty()) "Waiting for connection" else "Ready to sync",
                 color = Muted,
                 fontSize = 12.sp
             )
