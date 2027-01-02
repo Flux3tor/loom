@@ -22,7 +22,7 @@ public final class DiscoveryService: ObservableObject {
         guard listener == nil else { return }
 
         do {
-            let parameters = try DeviceIdentity.shared.makeTLSParameters()
+            let parameters = try DeviceIdentity.shared.makePairingListenerTLSParameters { _ in }
 
             let listener = try NWListener(
                 using: parameters,

@@ -29,6 +29,30 @@ private func makeFrame(type: String, payload: [String: JSONValue] = [:], version
     #expect(received == [message])
 }
 
+@Test func approvalFramesRoundTrip() throws {
+    let messages: [LoomMessage] = [.pairingAccepted, .pairingDeclined, .pairingCommit, .pairingReady]
+    let decoder = LoomFrameDecoder()
+    var received: [LoomMessage] = []
+    for message in messages {
+        let bytes = try LoomFrameEncoder.encode(message)
+        try decoder.receive(bytes) { received.append($0) }
+    }
+    try decoder.finish()
+    #expect(received == messages)
+}
+
+@Test func acceptsAndroidCommitWireFrame() throws {
+    let body = Data(#"{"version":1,"type":"pairing_commit","payload":{}}"#.utf8)
+    let count = UInt32(body.count).bigEndian
+    var bytes = Data()
+    withUnsafeBytes(of: count) { bytes.append(contentsOf: $0) }
+    bytes.append(body)
+    let decoder = LoomFrameDecoder()
+    var received: [LoomMessage] = []
+    try decoder.receive(bytes) { received.append($0) }
+    #expect(received == [.pairingCommit])
+}
+
 @Test func pingAndPongRoundTrip() throws {
     let encoder = LoomFrameEncoder.self
     let encoded = try encoder.encode(.ping) + encoder.encode(.pong)

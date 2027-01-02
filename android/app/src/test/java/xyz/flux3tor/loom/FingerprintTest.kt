@@ -36,6 +36,16 @@ class FingerprintTest {
         Fingerprint.normalizeFingerprint("deadbeef")
     }
 
+    @Test(expected = IllegalArgumentException::class)
+    fun normalizeFingerprintRejectsEmpty() {
+        Fingerprint.normalizeFingerprint("")
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun normalizeFingerprintRejectsWhitespace() {
+        Fingerprint.normalizeFingerprint("   ")
+    }
+
     @Test
     fun formatFingerprintInsertsColons() {
         val input = "ab".repeat(32)

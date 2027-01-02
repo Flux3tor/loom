@@ -2,7 +2,6 @@ package xyz.flux3tor.loom.networking
 
 import android.app.Notification
 import android.content.Context
-import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -17,7 +16,7 @@ import xyz.flux3tor.loom.models.Device
  * Requires the user to grant notification access in Settings → Apps → Special app
  * access → Notification access → loom.
  */
-class NotificationListenerService : NotificationListenerService() {
+class NotificationListenerService : android.service.notification.NotificationListenerService() {
 
     override fun onCreate() {
         super.onCreate()
@@ -27,15 +26,16 @@ class NotificationListenerService : NotificationListenerService() {
         super.onNotificationPosted(sbn)
 
         val packageName = sbn.packageName
+        if (packageName == this.packageName) return
         val appName = getAppName(packageName)
         val notification = sbn.notification
-        val title = notification.extras?.getString(Notification.EXTRA_TITLE)
+        val title = notification.extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()
         val body = notification.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()
         val timestamp = sbn.postTime
 
         CoroutineScope(Dispatchers.IO + Job()).launch {
             NotificationSyncHolder.instance?.sendPostedNotification(
-                id = sbn.id.toString(),
+                id = sbn.key,
                 packageName = packageName,
                 appName = appName,
                 title = title,
@@ -49,7 +49,7 @@ class NotificationListenerService : NotificationListenerService() {
         super.onNotificationRemoved(sbn)
 
         CoroutineScope(Dispatchers.IO + Job()).launch {
-            NotificationSyncHolder.instance?.sendRemovedNotification(id = sbn.id.toString())
+            NotificationSyncHolder.instance?.sendRemovedNotification(id = sbn.key)
         }
     }
 

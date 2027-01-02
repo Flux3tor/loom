@@ -46,10 +46,11 @@ class DiscoveryService(context: Context) {
 
     private var resolving = false
 
-    fun start() {
+    fun start(manual: Boolean = false) {
 
         if (listener != null) return
 
+        if (!manual && callbacks.isNotEmpty()) return
         _devices.value = emptyList()
         _status.value = "Starting discovery..."
 
@@ -177,15 +178,13 @@ class DiscoveryService(context: Context) {
 
             if (Build.VERSION.SDK_INT >= 37) {
 
-                Log.d(
-                    TAG,
-                    "Starting Android 17 native device picker"
-                )
+                Log.d(TAG, if (manual) "Starting device picker" else "Discovering approved devices")
 
                 val request = DiscoveryRequest
                     .Builder("_loom._tcp")
                     .setFlags(
-                        DiscoveryRequest.FLAG_SHOW_PICKER
+                        if (manual) DiscoveryRequest.FLAG_SHOW_PICKER
+                        else DiscoveryRequest.FLAG_USER_APPROVED_ONLY
                     )
                     .build()
 
@@ -364,6 +363,7 @@ class DiscoveryService(context: Context) {
                     ) {
                         handler.post {
 
+                            if (listener !== activeListener) return@post
                             resolving = false
 
                             Log.e(
@@ -380,10 +380,10 @@ class DiscoveryService(context: Context) {
                     ) {
                         handler.post {
 
+                            if (listener !== activeListener) return@post
                             resolving = false
 
                             if (
-                                listener === activeListener &&
                                 _devices.value.any {
                                     it.name == serviceInfo.serviceName
                                 }
@@ -516,6 +516,11 @@ class DiscoveryService(context: Context) {
         }
     }
 
+    fun restart(manual: Boolean = false) {
+        stop()
+        start(manual)
+    }
+
     fun stop() {
 
         val current = listener
@@ -560,6 +565,7 @@ class DiscoveryService(context: Context) {
         }
 
         pendingServices.clear()
+        resolving = false
 
         _devices.value = emptyList()
 

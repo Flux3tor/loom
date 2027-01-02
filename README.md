@@ -1,128 +1,126 @@
-# loom
+<div align="center">
 
-loom is a local-first, peer-to-peer companion app that keeps your clipboard and
-notifications in sync between your Android device and your Mac — without a cloud
-account and without sending your data to a third-party server.
+# loom.
 
-## What it does
+Your devices, in sync.
 
-- **Clipboard sync:** Copy text on one device, paste it on the other. Text
-  clipboard changes are pushed to paired peers over an encrypted local-network
-  connection, with dedupe and loop prevention so nothing bounces back.
-- **Notification mirroring:** Notifications posted on your Android device are
-  forwarded to your Mac and surfaced there as local notifications. Sensitive
-  apps can be added to a blocklist so their notifications never leave the
-  device.
-- **Secure pairing:** Each installation generates a unique device identity
-  (EC P-256). Peers exchange full SHA-256 certificate fingerprints out of band
-  during pairing and pin them before any data connection is trusted
-  (fail-closed).
-- **Local only:** All communication runs over direct mutual-TLS (TLS 1.2+)
-  connections between your own devices on your local network. Discovery uses
-  Bonjour (macOS) / NSD (Android). Nothing is relayed through a server.
+Connect your Android and Mac. Share your clipboard and mirror notifications without a cloud account.
 
-## Requirements
+[Website](https://getloom.xyz) · [Downloads](https://github.com/Flux3tor/loom/releases) · [Report an issue](https://github.com/Flux3tor/loom/issues)
 
-- **Android:** API 26+ (Android 8.0), requires granting "Notification access"
-  to loom for notification mirroring.
-- **macOS:** macOS 14+. The app runs as a menu bar extra. Built and tested in a
-  Command Line Tools-only environment; full `.app` bundling, code signing, and
-  notarization require Xcode and are manual release steps.
+</div>
 
-## Install / build
+## Features
+
+- **clip.** — Copy and paste text between your Android and Mac. Use **Send to Mac** from Android's text-selection menu when automatic clipboard access is restricted.
+- **notify.** — See Android notifications on your Mac. Choose which apps to exclude using the notification blocklist.
+- Discover devices on the same local network, approve pairing requests, and reconnect previously trusted devices.
+- Optional clipboard history, separate feature toggles, and a native monochrome interface.
+
+## Get loom
+
+| Platform | Requirements | Installation |
+| --- | --- | --- |
+| Android | Android 8.0+ (API 26) | [Release APK](https://github.com/Flux3tor/loom/releases) |
+| macOS | macOS 14+ | [Apple Silicon testing preview](https://github.com/Flux3tor/loom/releases) or [build from source](#macos) |
+
+The v1 Mac preview is ad-hoc signed, not notarized. macOS may block downloaded copies. For local testing, build from source. A Developer ID-signed and notarized installer is not yet available.
+
+Install the Android APK from the release page, open loom on both devices, and approve the pairing request on the same trusted Wi-Fi network. Grant Android notification access to enable notify. If you previously installed a debug build, Android may reject an update signed with a different key; uninstalling that build removes its local data and pairing identity.
+
+## Limitations
+
+- Android restricts reading clipboard contents from other apps while loom is in the background. Use the explicit Send to Mac action or bring loom into focus.
+- Notification mirroring is Android → Mac, not Mac → Android.
+- Android notification access, background operation, and local network discovery depend on OS and manufacturer settings.
+- The Mac preview targets Apple Silicon; source builds target the build machine.
+
+## Security and privacy
+
+loom is designed around direct local-network TLS connections with a per-installation identity stored in Android Keystore or macOS Keychain. Discovery uses Bonjour / Android NSD. There is no loom account or cloud relay.
+
+Pairing uses explicit approval and **trust on first use** (TOFU). Device names are not independent proof of identity; initial pairing is not protected against an active man-in-the-middle. Pair on a trusted network and confirm only a device you control. Subsequent connections verify pinned certificate fingerprints.
+
+The native apps use device names, network discovery information and pairing state to maintain connections. When enabled, clipboard text and Android notification information (including app, title and text) are shared with approved connected devices. Android uses installed-app information for the notification blocklist. Settings and optional clipboard history are stored locally. Receiving operating systems may retain clipboard contents or notifications independently.
+
+You can disable sync, revoke notification access, block apps, clear or disable clipboard history, and forget paired devices. Android backup and device-transfer exclusions are configured for app data; system and manufacturer behavior can vary. Uninstalling or clearing local history does not erase information already received by another device.
+
+Do not share diagnostic logs containing private clipboard text, notification content, credentials or device identities. This privacy explanation covers the native apps, not GitHub or other distribution services.
+
+## Build from source
 
 ### Android
 
+Requires the Android SDK, the project's Gradle-compatible JDK and ADB for device testing.
+
 ```bash
 cd android
-./gradlew :app:assembleDebug
-```
-
-The debug APK is output to `app/build/outputs/apk/debug/`. Install it on your
-device with `adb install`. An unsigned release APK can be built with
-`./gradlew :app:assembleRelease`; signing is a manual release step (no signing
-credentials are checked in).
-
-Tests and lint:
-
-```bash
-./gradlew :app:testDebugUnitTest :app:lintDebug
+./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
 ### macOS
 
+Requires macOS and a Swift toolchain compatible with `macos/Package.swift`.
+
 ```bash
 cd macos
-swift build          # builds the library and the LoomUI executable
-swift build --build-tests  # compiles the test target
+swift test --no-parallel
+bash scripts/build.sh
+open dist/loom.app
 ```
-
-The macOS test suite compiles cleanly in this environment; XCTest execution
-requires a full Xcode installation (Command Line Tools only is a documented
-blocker).
 
 ### Website
 
 ```bash
 cd website
-npm ci && npm run build
+npm ci
+npm run dev
 ```
 
-## Security model
+Run `npm run lint && npm run build` before deploying changes.
 
-- **Per-install identity:** Each device generates its own EC P-256 identity at
-  first launch. The private key is stored in the platform keystore
-  (Android Keystore / macOS Keychain) and is never transmitted.
-- **Mutual TLS with pinned fingerprints:** Connections use mutual TLS 1.2+.
-  During pairing, both peers display their full SHA-256 certificate fingerprint
-  and the user confirms the match out of band. Only confirmed fingerprints are
-  pinned; all other peers are rejected (fail-closed).
-- **Blocklist:** Notification mirroring can be restricted per app package name
-  so sensitive apps (banking, password managers, etc.) never leave the device.
-- **No logging of payload content:** Clipboard text and notification bodies are
-  never written to logcat/os_log; only non-sensitive metadata (message type,
-  notification id) is logged.
+## Maintainer releases
 
-## Privacy
+Release keys and notarization credentials must never be committed or included in release archives. Keep a secure offline backup of the Android release key; it is needed for updates.
 
-loom does not collect, transmit, or store any personal data outside your own
-devices. Clipboard text and notification contents travel only over the encrypted
-local connection between your paired devices. There is no account, no cloud
-backend, and no analytics.
+Create the Android key only once, if no release keystore exists:
+
+```bash
+umask 077
+mkdir -p ~/.config/loom
+test ! -e ~/.config/loom/loom-release.p12 &&
+keytool -genkeypair -storetype PKCS12 \
+  -keystore ~/.config/loom/loom-release.p12 \
+  -alias loom -keyalg RSA -keysize 3072 -validity 10000 \
+  -dname "CN=loom"
+```
+
+Build a signed Android APK and a local-testing Mac archive:
+
+```bash
+(cd android && bash scripts/release.sh)
+(cd macos && bash scripts/release.sh --preview)
+```
+
+Artifacts and SHA-256 checksums are written to `~/loom-releases/v1/` by default. Verify and test the exact artifacts before publishing. Bump Android versionCode and macOS bundle build versions on subsequent releases.
+
+For a notarized macOS installer, an eligible publisher must have Apple Developer Program membership, a Developer ID Application identity and a configured notarytool Keychain profile. With those in place:
+
+```bash
+cd macos
+security find-identity -v -p codesigning
+xcrun notarytool store-credentials loom-notary
+LOOM_SIGNING_IDENTITY='Developer ID Application: YOUR NAME (TEAMID)' \
+LOOM_NOTARY_PROFILE=loom-notary bash scripts/release.sh --notarized
+```
+
+Check pairing approval/rejection, reconnect, forgetting, both clipboard directions, the explicit selection action, notification access/blocklist and disabled feature behavior on real devices. Verify that unknown or revoked peers cannot receive data. Confirm checksum integrity and signing before attaching release files.
 
 ## Contributing
 
-Bug reports, feature suggestions, and pull requests are welcome on GitHub:
-https://github.com/Flux3tor/loom
+Issues and pull requests are welcome. For protocol details, see [protocol/](protocol/). Report security issues privately to the maintainer rather than opening a public issue with sensitive details.
 
-Please open an issue to discuss larger changes before implementing them.
+## License
 
-## Vulnerability reporting
-
-Please do not disclose security issues publicly. Report them privately via the
-GitHub repository (or to the maintainer directly) so they can be addressed
-before public disclosure.
-
-## Release process
-
-Release artifacts are unsigned by default (no signing credentials are checked
-in):
-
-- Android: unsigned release APK via `./gradlew :app:assembleRelease`.
-- macOS: `.app` bundling, code signing, and notarization require Xcode and are
-  manual steps.
-
-Signing credentials and notarization tooling are out of scope for this
-repository and must be supplied manually at release time.
-
-## Known limitations
-
-- No physical Android device is currently available for end-to-end testing
-  (no device visible via ADB); verification is via unit tests and emulator/
-  simulated peer tests only.
-- Full Xcode is not available locally, so macOS `.app` bundling, code signing,
-  and notarization cannot be completed locally.
-
----
-
-loom — your devices, in sync.
+[MIT](LICENSE)

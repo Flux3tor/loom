@@ -67,7 +67,7 @@ struct ClipboardTests {
         #expect(sender.sent.isEmpty)
     }
 
-    @Test func incomingClipboardTrailingWhitespaceIsNormalized() {
+    @Test func incomingClipboardTrailingWhitespaceIsPreserved() {
         let pasteboard = FakePasteboard()
         pasteboard.text = "new"
         let sender = FakeSender()
@@ -75,8 +75,8 @@ struct ClipboardTests {
 
         manager.onIncomingClipboard(text: "new \n")
 
-        #expect(pasteboard.text == "new")
-        #expect(pasteboard.setStringCalls == 0)
+        #expect(pasteboard.text == "new \n")
+        #expect(pasteboard.setStringCalls == 1)
         #expect(sender.sent.isEmpty)
     }
 

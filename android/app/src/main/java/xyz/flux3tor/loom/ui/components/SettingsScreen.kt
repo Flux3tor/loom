@@ -1,260 +1,143 @@
 package xyz.flux3tor.loom.ui.components
 
-import androidx.compose.foundation.background
+import android.content.Intent
+import android.provider.Settings
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import xyz.flux3tor.loom.R
 import xyz.flux3tor.loom.networking.NotificationSyncManager
+import xyz.flux3tor.loom.ui.theme.*
 
-private val Surface = Color(0xFF1C1C1C)
-private val Muted = Color(0xFF909090)
-private val Foreground = Color(0xFFF5F5F5)
+data class InstalledApp(val name: String, val packageName: String)
 
 @Composable
 fun SettingsScreen(
     notificationSync: NotificationSyncManager?,
-    onDismiss: () -> Unit
+    clipboardEnabled: Boolean,
+    onClipboardEnabledChange: (Boolean) -> Unit,
+    notificationEnabled: Boolean,
+    notificationPermissionGranted: Boolean,
+    onNotificationEnabledChange: (Boolean) -> Unit,
+    onOpenHistory: () -> Unit
 ) {
     val context = LocalContext.current
-
-    var clipboardEnabled by remember { mutableStateOf(true) }
-    var notificationEnabled by remember { mutableStateOf(true) }
-    var blocklistInput by remember { mutableStateOf("") }
-    var blockedPackages by remember { mutableStateOf(emptyList<String>()) }
+    var blocklistDialogOpen by remember { mutableStateOf(false) }
+    var blocklistSearch by remember { mutableStateOf("") }
+    var blockedApps by remember { mutableStateOf(emptyList<String>()) }
+    var installedApps by remember { mutableStateOf(emptyList<InstalledApp>()) }
+    var appListLoading by remember { mutableStateOf(true) }
     var message by remember { mutableStateOf<String?>(null) }
-    var messageSuccess by remember { mutableStateOf<Boolean?>(null) }
 
     fun refreshBlocked() {
-        blockedPackages = notificationSync?.blockedPackages()?.toList() ?: emptyList()
+        blockedApps = notificationSync?.blockedPackages()?.toList() ?: emptyList()
     }
 
-    // Snapshot of current blocklist (refreshed on show).
-    LaunchedEffect(Unit) {
+    LaunchedEffect(notificationSync) {
         refreshBlocked()
+        installedApps = withContext(Dispatchers.IO) {
+            runCatching {
+                val pm = context.packageManager
+                pm.getInstalledApplications(0).map { info ->
+                    InstalledApp(runCatching { info.loadLabel(pm).toString() }.getOrDefault(info.packageName), info.packageName)
+                }.sortedBy { it.name.lowercase() }
+            }.getOrDefault(emptyList())
+        }
+        appListLoading = false
     }
 
-    fun addBlocked() {
-        val pkg = blocklistInput.trim()
-        if (pkg.isEmpty()) return
-        notificationSync?.addBlockedPackage(pkg)
-        blocklistInput = ""
+    fun toggleBlocked(packageName: String) {
+        if (blockedApps.contains(packageName)) notificationSync?.removeBlockedPackage(packageName)
+        else notificationSync?.addBlockedPackage(packageName)
         refreshBlocked()
-        message = "Blocked $pkg."
-        messageSuccess = true
-    }
-
-    fun removeBlocked(pkg: String) {
-        notificationSync?.removeBlockedPackage(pkg)
-        refreshBlocked()
-        message = "Unblocked $pkg."
-        messageSuccess = true
     }
 
     Column(
-        modifier = Modifier.fillMaxSize().padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(top = 24.dp, bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(22.dp)
     ) {
-        Text(
-            text = "Settings",
-            fontSize = 32.sp,
-            fontWeight = FontWeight.Bold,
-            color = Foreground
-        )
+        PageHeading("Settings", "Choose what stays in sync.")
 
-        message?.let { msg ->
-            Text(
-                text = msg,
-                fontSize = 13.sp,
-                color = if (messageSuccess == true) Color(0xFF4ADE80) else Color(0xFFF87171)
-            )
-        }
-
-        // MARK: Local network
-        Section("Local network") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = "Bonjour / NSD discovery",
-                    fontSize = 14.sp,
-                    color = Foreground
-                )
-                Text(
-                    text = "Running",
-                    fontSize = 13.sp,
-                    color = Color(0xFF4ADE80)
-                )
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            SectionLabel("Clipboard")
+            LoomCard {
+                SettingRow(R.drawable.ic_content_paste, "Clipboard synchronization", "Sync text across devices",
+                    trailing = { LoomSwitch(clipboardEnabled, onClipboardEnabledChange, "Clipboard synchronization") })
+                LoomDivider()
+                SettingRow(R.drawable.ic_history, "Clipboard history", "Manage saved clipboard items", onClick = onOpenHistory)
             }
-            Text(
-                text = "loom advertises and discovers peers on the local network over mutual TLS.",
-                fontSize = 12.sp,
-                color = Muted
-            )
+            Text("Android clipboard access requires loom to be in focus. Use Send to Mac from selected text to send from other apps.",
+                color = Muted, style = MaterialTheme.typography.bodySmall)
         }
-
-        // MARK: Clipboard
-        Section("Clipboard") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Switch(
-                    checked = clipboardEnabled,
-                    onCheckedChange = { clipboardEnabled = it },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color(0xFF4ADE80),
-                        uncheckedThumbColor = Muted
-                    )
-                )
-                Text(
-                    text = "Clipboard synchronization",
-                    fontSize = 14.sp,
-                    color = Foreground
-                )
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            SectionLabel("Notifications")
+            LoomCard {
+                SettingRow(R.drawable.ic_notifications, "Notification mirroring", "Receive phone notifications on Mac",
+                    trailing = { LoomSwitch(notificationEnabled, onNotificationEnabledChange, "Notification mirroring") })
+                LoomDivider()
+                SettingRow(R.drawable.ic_shield, "Notification access",
+                    if (notificationPermissionGranted) "Permission granted" else "Permission required",
+                    onClick = {
+                        runCatching { context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+                            .onFailure { message = "Could not open notification settings." }
+                    })
+                LoomDivider()
+                SettingRow(R.drawable.ic_notifications, "Blocked apps",
+                    if (appListLoading) "Loading apps…" else if (blockedApps.isEmpty()) "No apps blocked" else "${blockedApps.size} blocked",
+                    onClick = if (appListLoading) null else ({ blocklistSearch = ""; blocklistDialogOpen = true }))
             }
-            Text(
-                text = "Text clipboard changes are pushed to paired peers and mirrored locally.",
-                fontSize = 12.sp,
-                color = Muted
-            )
+            Text("Notifications from blocked apps are not forwarded.", color = Muted, style = MaterialTheme.typography.bodySmall)
+            message?.let { Text(it, color = Muted, style = MaterialTheme.typography.bodySmall) }
         }
+    }
 
-        // MARK: Notification
-        Section("Notifications") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Switch(
-                    checked = notificationEnabled,
-                    onCheckedChange = { notificationEnabled = it },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color(0xFF4ADE80),
-                        uncheckedThumbColor = Muted
-                    )
-                )
-                Text(
-                    text = "Notification mirroring",
-                    fontSize = 14.sp,
-                    color = Foreground
-                )
-            }
-            Text(
-                text = "Notifications from other apps are forwarded to paired peers. " +
-                    "Grant Notification access in Settings → Apps → Special app access → loom.",
-                fontSize = 12.sp,
-                color = Muted
-            )
+    if (blocklistDialogOpen) {
+        val allApps = (installedApps + blockedApps.filter { pkg -> installedApps.none { it.packageName == pkg } }
+            .map { InstalledApp(it, it) }).distinctBy { it.packageName }
+        val filtered = allApps.filter {
+            it.name.contains(blocklistSearch, ignoreCase = true) || it.packageName.contains(blocklistSearch, ignoreCase = true)
         }
-
-        // MARK: Blocklist
-        Section("Notification blocklist") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                TextField(
-                    value = blocklistInput,
-                    onValueChange = { blocklistInput = it },
-                    label = { Text("Package name") },
-                    modifier = Modifier.weight(1f),
-                    singleLine = true
-                )
-                Button(
-                    onClick = { addBlocked() },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = Color(0xFF292929),
-                        contentColor = Foreground
-                    )
-                ) {
-                    Text("Add")
-                }
-            }
-            if (blockedPackages.isNotEmpty()) {
-                LazyColumn(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    items(items = blockedPackages, key = { item: String -> item }) { pkg: String ->
-                        BlockedItem(pkg, { removeBlocked(pkg) })
+        AlertDialog(
+            onDismissRequest = { blocklistDialogOpen = false },
+            containerColor = Surface,
+            title = { Text("Blocked apps") },
+            text = {
+                Column(Modifier.fillMaxWidth().heightIn(max = 390.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(blocklistSearch, { blocklistSearch = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                        placeholder = { Text("Search apps") },
+                        leadingIcon = { Icon(painterResource(R.drawable.ic_search), null, tint = Muted) })
+                    Text("Select apps to exclude from mirroring.", color = Muted, style = MaterialTheme.typography.bodySmall)
+                    if (filtered.isEmpty()) Text("No matching apps.", color = Muted)
+                    else LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false)) {
+                        items(filtered, key = { it.packageName }) { app ->
+                            Row(Modifier.fillMaxWidth().toggleable(value = app.packageName in blockedApps, role = Role.Checkbox, onValueChange = { toggleBlocked(app.packageName) }).padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(checked = app.packageName in blockedApps, onCheckedChange = null,
+                                    modifier = Modifier.padding(12.dp),
+                                    colors = CheckboxDefaults.colors(checkedColor = Foreground, checkmarkColor = Background, uncheckedColor = Muted))
+                                Column(Modifier.weight(1f)) {
+                                    Text(app.name, style = MaterialTheme.typography.bodyMedium, color = Foreground)
+                                    Text(app.packageName, style = MaterialTheme.typography.bodySmall, color = Muted, maxLines = 1)
+                                }
+                            }
+                        }
                     }
                 }
-            } else {
-                Text(
-                    text = "No blocked packages. Notifications from all apps are mirrored.",
-                    fontSize = 12.sp,
-                    color = Muted
-                )
-            }
-            Text(
-                text = "Add app package names (e.g. com.example.bank) whose notifications must never leave this device.",
-                fontSize = 12.sp,
-                color = Muted
-            )
-        }
-
-        Spacer(modifier = Modifier.weight(1f))
-
-        Button(
-            onClick = { onDismiss() },
-            modifier = Modifier.fillMaxWidth(),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = Surface,
-                contentColor = Foreground
-            )
-        ) {
-            Text("Done")
-        }
-    }
-}
-
-private @Composable fun Section(
-    title: String,
-    content: @Composable () -> Unit
-) {
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Text(
-            text = title,
-            fontSize = 10.sp,
-            fontWeight = FontWeight.SemiBold,
-            letterSpacing = 2.sp,
-            color = Muted
+            },
+            confirmButton = { TextButton(onClick = { blocklistDialogOpen = false }) { Text("Done") } }
         )
-        content()
-    }
-}
-
-@Composable
-private fun BlockedItem(pkg: String, onRemove: () -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(Color(0xFF292929), RoundedCornerShape(8.dp))
-            .padding(10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Text(text = pkg, fontSize = 13.sp, color = Foreground)
-        TextButton(onClick = onRemove) {
-            Text("Remove")
-        }
     }
 }

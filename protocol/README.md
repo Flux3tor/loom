@@ -31,8 +31,10 @@ See [`protocol/messages.md`](messages.md) for the full schema and
 
 ## Security
 
-Every connection is mutual-TLS. Each installation generates a unique identity
-stored in the platform secure enclave (Android Keystore / macOS Keychain).
-Peers exchange full SHA-256 certificate fingerprints out of band during pairing
-and pin them before trusting a connection. Unverified or revoked fingerprints
-are rejected.
+Every connection uses mutual TLS and a per-installation certificate backed by
+Android Keystore or macOS Keychain. First-time pairing uses explicit approval
+and trust on first use (TOFU): device names are not authenticated and first use
+is not protected against an active man-in-the-middle. After approval, peers pin
+the certificate fingerprints; reconnections require these pins. Pair only on a
+trusted local network and approve only the intended device. See
+[pairing.md](pairing.md) for details.

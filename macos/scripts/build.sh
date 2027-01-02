@@ -17,12 +17,12 @@ SWIFT_ARGS=(--configuration release --scratch-path "${LOOM_SWIFT_SCRATCH_PATH:-$
 
 plutil -lint "$PLIST"
 EXECUTABLE="$(plutil -extract CFBundleExecutable raw -expect string "$PLIST")"
-[[ "$EXECUTABLE" == "$APP_NAME" ]] || fail "CFBundleExecutable must match the SwiftPM product ($APP_NAME)."
+[[ "$EXECUTABLE" == "$APP_NAME" ]] || fail "CFBundleExecutable must match the bundle executable ($APP_NAME)."
 
 printf 'Building %s (release configuration)...\n' "$APP_NAME"
-swift build "${SWIFT_ARGS[@]}" --product "$APP_NAME"
+swift build "${SWIFT_ARGS[@]}" --product LoomUI
 BIN_DIR="$(swift build "${SWIFT_ARGS[@]}" --show-bin-path)"
-BINARY="$BIN_DIR/$APP_NAME"
+BINARY="$BIN_DIR/LoomUI"
 [[ -f "$BINARY" && -x "$BINARY" ]] || fail "SwiftPM executable not found: $BINARY"
 
 # Stage beside the destination. A build, packaging, or signing failure leaves
@@ -37,12 +37,15 @@ STAGED_APP="$STAGE_DIR/$APP_NAME.app"
 mkdir -p "$STAGED_APP/Contents/MacOS"
 install -m 755 "$BINARY" "$STAGED_APP/Contents/MacOS/$EXECUTABLE"
 install -m 644 "$PLIST" "$STAGED_APP/Contents/Info.plist"
+mkdir -p "$STAGED_APP/Contents/Resources"
+install -m 644 Resources/loom.icns "$STAGED_APP/Contents/Resources/loom.icns"
 
-printf 'Applying ad hoc signature for local testing...\n'
-codesign --force --sign - "$STAGED_APP"
+SIGNING_IDENTITY="${LOOM_SIGNING_IDENTITY:--}"
+printf 'Signing app bundle...\n'
+codesign --force --sign "$SIGNING_IDENTITY" "$STAGED_APP"
 codesign --verify --strict --all-architectures "$STAGED_APP"
 
 rm -rf -- "$APP_DIR"
 mv -- "$STAGED_APP" "$APP_DIR"
 printf 'Verified local app bundle: %s\n' "$APP_DIR"
-printf 'This build is ad hoc signed; it is not notarized or ready for distribution.\n'
+printf 'This build has not been notarized and is intended for local testing.\n'

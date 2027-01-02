@@ -15,8 +15,9 @@ const geistMono = Geist_Mono({
 export const metadata: Metadata = {
   title: "loom. | Your devices, in sync.",
   description:
-    "An open-source companion for seamless clipboard synchronization and notification mirroring between Android and macOS.",
+    "Share clipboard text between Android and Mac and mirror Android notifications to macOS. Open source, local network, no account required.",
   applicationName: "loom",
+  metadataBase: new URL("https://getloom.xyz"),
   keywords: [
     "loom",
     "Android",
@@ -29,6 +30,9 @@ export const metadata: Metadata = {
     type: "website",
     locale: "en_US",
     siteName: "loom",
+    url: "https://getloom.xyz",
+    title: "loom. | Your devices, in sync.",
+    description: "Your clipboard and Android notifications, connected to your Mac.",
   },
 };
 

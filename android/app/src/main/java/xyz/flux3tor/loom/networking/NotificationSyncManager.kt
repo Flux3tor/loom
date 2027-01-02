@@ -1,6 +1,7 @@
 package xyz.flux3tor.loom.networking
 
 import xyz.flux3tor.loom.models.Device
+import android.content.Context
 
 /**
  * Sends notification mirroring messages to a paired peer.
@@ -12,14 +13,20 @@ import xyz.flux3tor.loom.models.Device
  *
  * Thread-safe: all mutable state is guarded by [stateLock].
  */
-class NotificationSyncManager(private val sender: ClipboardSender) {
+class NotificationSyncManager(private val sender: ClipboardSender, context: Context? = null) {
 
     private val stateLock = java.util.concurrent.locks.ReentrantLock()
 
     private var connectedDevice: Device? = null
 
     /// Package names whose notifications must never be mirrored.
-    private val blockedPackages = mutableSetOf<String>()
+    private val prefs = context?.applicationContext?.getSharedPreferences("xyz.flux3tor.loom.settings", Context.MODE_PRIVATE)
+    private val blockedPackages = prefs?.getStringSet("blockedPackages", emptySet())?.toMutableSet() ?: mutableSetOf()
+    @Volatile private var enabled = false
+
+    fun setEnabled(value: Boolean) {
+        enabled = value
+    }
 
     /// Last notification IDs we have forwarded, used to dedupe removal echoes.
     private var forwardedIds = mutableSetOf<String>()
@@ -28,6 +35,7 @@ class NotificationSyncManager(private val sender: ClipboardSender) {
     fun setConnectedDevice(device: Device?) {
         stateLock.lock()
         try {
+            if (connectedDevice != device) forwardedIds.clear()
             connectedDevice = device
         } finally {
             stateLock.unlock()
@@ -49,6 +57,7 @@ class NotificationSyncManager(private val sender: ClipboardSender) {
         stateLock.lock()
         try {
             blockedPackages.add(packageName)
+            prefs?.edit()?.putStringSet("blockedPackages", blockedPackages.toSet())?.apply()
         } finally {
             stateLock.unlock()
         }
@@ -59,6 +68,7 @@ class NotificationSyncManager(private val sender: ClipboardSender) {
         stateLock.lock()
         try {
             blockedPackages.remove(packageName)
+            prefs?.edit()?.putStringSet("blockedPackages", blockedPackages.toSet())?.apply()
         } finally {
             stateLock.unlock()
         }
@@ -96,12 +106,12 @@ class NotificationSyncManager(private val sender: ClipboardSender) {
         stateLock.lock()
         val device = connectedDevice
         val shouldSend =
-            device != null &&
+            enabled && device != null &&
                 !blockedPackages.contains(packageName) &&
                 forwardedIds.add(id)
         stateLock.unlock()
 
-        if (!shouldSend) return
+        if (!shouldSend || device == null || !enabled) return
 
         val message = ProtocolMessage.Notification(
             id = id,
@@ -110,17 +120,20 @@ class NotificationSyncManager(private val sender: ClipboardSender) {
             body = body ?: "",
             timestamp = timestamp
         )
-        sender.sendMessage(device, message)
+        if (sender.sendMessage(device, message).isFailure) {
+            stateLock.lock()
+            try { forwardedIds.remove(id) } finally { stateLock.unlock() }
+        }
     }
 
     /// Forward a removed notification to the connected peer, if we previously forwarded it.
     suspend fun sendRemovedNotification(id: String) {
         stateLock.lock()
         val device = connectedDevice
-        val shouldSend = device != null && forwardedIds.remove(id)
+        val shouldSend = enabled && device != null && forwardedIds.remove(id)
         stateLock.unlock()
 
-        if (!shouldSend) return
+        if (!shouldSend || device == null || !enabled) return
 
         val message = ProtocolMessage.NotificationRemoved(id = id)
         sender.sendMessage(device, message)

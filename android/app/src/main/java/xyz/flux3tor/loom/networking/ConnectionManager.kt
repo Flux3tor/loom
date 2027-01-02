@@ -1,502 +1,272 @@
 package xyz.flux3tor.loom.networking
 
 import android.content.Context
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import xyz.flux3tor.loom.models.Device
-import java.io.DataInputStream
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
+import java.security.MessageDigest
+import java.security.cert.X509Certificate
 import javax.net.ssl.SSLSocket
 import kotlin.coroutines.coroutineContext
 
-/**
- * Abstraction over sending a single protocol message to a peer. Implemented by
- * [ConnectionManager] in production and by fakes in tests.
- */
 interface ClipboardSender {
     suspend fun sendMessage(device: Device, message: ProtocolMessage): Result<Unit>
 }
 
-class ConnectionManager(private val context: Context) : ClipboardSender {
+sealed interface ConnectionStatus {
+    data object Disconnected : ConnectionStatus
+    data class Connecting(val deviceName: String) : ConnectionStatus
+    data class AwaitingApproval(val deviceName: String) : ConnectionStatus
+    data class Connected(val deviceName: String, val peerFingerprint: String, val device: Device) : ConnectionStatus
+}
 
-    companion object {
-        private const val TAG = "loom.connection"
-        private const val TIMEOUT = 5000
-        private const val MAX_SEND_ATTEMPTS = 3
-        private const val SEND_BACKOFF_BASE_MS = 1000L
+class ConnectionManager(context: Context) : ClipboardSender {
+    private val context = context.applicationContext
+    private val pairingManager by lazy { PairingManager.get(this.context) }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val stateLock = Any()
+    private val attemptMutex = Mutex()
+    private val _connectionStatus = MutableStateFlow<ConnectionStatus>(ConnectionStatus.Disconnected)
+    val connectionStatus: StateFlow<ConnectionStatus> = _connectionStatus.asStateFlow()
+
+    private class Peer(val device: Device, val fingerprint: String, val socket: SSLSocket) {
+        val writeLock = Any()
     }
 
-    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var active: Peer? = null
+    private var pending: Socket? = null
+    private var attemptCancelled = false
+    private var stopped = false
+    private var onMessage: (ProtocolMessage) -> Unit = {}
 
-    private fun createSSLContext(): javax.net.ssl.SSLContext =
-        DeviceIdentity.get(context).makeSSLContext()
+    fun start(onMessage: (ProtocolMessage) -> Unit) {
+        this.onMessage = onMessage
+    }
 
-    /**
-     * Creates an SSLContext for bootstrapping a new pairing. It trusts only the
-     * single [expectedPeerFingerprint] — narrow, non-permissive trust for the
-     * pairing handshake.
-     */
-    private fun createPairingSSLContext(expectedPeerFingerprint: String): javax.net.ssl.SSLContext =
-        DeviceIdentity.get(context).makePairingSSLContext(expectedPeerFingerprint)
+    suspend fun pair(device: Device): Result<String> = establish(device, requestPairing = true)
 
-    /**
-     * Sends a single protocol message to a device over a fresh mutual-TLS connection.
-     * Used for clipboard, notification, and other one-way data messages.
-     */
-    override suspend fun sendMessage(device: Device, message: ProtocolMessage): Result<Unit> =
-        withContext(Dispatchers.IO) {
+    suspend fun reconnect(device: Device): Result<String> = establish(device, requestPairing = false)
 
-            if (!device.isResolved) {
-                return@withContext Result.failure(
-                    IllegalArgumentException("Device is not resolved")
-                )
+    private suspend fun establish(device: Device, requestPairing: Boolean): Result<String> {
+        if (!device.isResolved) return Result.failure(IllegalArgumentException("Device is not resolved"))
+        if (requestPairing) attemptMutex.lock()
+        else if (!attemptMutex.tryLock()) return Result.failure(IllegalStateException("A connection is already in progress"))
+        try {
+            synchronized(stateLock) {
+                if (stopped) return Result.failure(IllegalStateException("Connection manager stopped"))
+                if (active != null && !requestPairing) {
+                    return Result.success(active!!.fingerprint)
+                }
+                if (active != null) return Result.failure(IllegalStateException("Forget or disconnect the current device first"))
+                attemptCancelled = false
+                _connectionStatus.value = ConnectionStatus.Connecting(device.name)
             }
-
-            var lastError: Exception? = null
-
-            val addresses = device.addresses.sortedBy {
-                if (it.contains(":")) 1 else 0
-            }
-
-            for (address in addresses) {
-                for (attempt in 1..MAX_SEND_ATTEMPTS) {
+            return withContext(Dispatchers.IO) {
+                var lastError: Exception = IllegalStateException("No reachable addresses")
+                val addresses = device.addresses.distinct().sortedBy { if (it.contains(":")) 0 else 1 }
+                for (address in addresses) {
                     coroutineContext.ensureActive()
-
+                    val tcp = Socket(Proxy.NO_PROXY)
+                    var tls: SSLSocket? = null
+                    var transferred = false
+                    var newPin: String? = null
+                    var approvalStage = false
                     try {
-
-                        val startTime = System.nanoTime()
-
-                        Socket(Proxy.NO_PROXY).use { tcpSocket ->
-
-                            device.network?.let { network ->
-                                network.bindSocket(tcpSocket)
-                            }
-
-                            tcpSocket.soTimeout = TIMEOUT
-                            tcpSocket.tcpNoDelay = true
-
-                            tcpSocket.connect(
-                                InetSocketAddress(address, device.port),
-                                TIMEOUT
-                            )
-
-                            val sslContext = createSSLContext()
-
-                            val sslSocket =
-                                sslContext.socketFactory.createSocket(
-                                    tcpSocket, address, device.port, true
-                                ) as SSLSocket
-
-                            sslSocket.use { tls ->
-
-                                tls.useClientMode = true
-                                tls.soTimeout = TIMEOUT
-
-                                val allowedProtocols =
-                                    setOf("TLSv1.2", "TLSv1.3")
-
-                                tls.enabledProtocols =
-                                    tls.supportedProtocols
-                                        .filter { it in allowedProtocols }
-                                        .toTypedArray()
-
-                                tls.startHandshake()
-
-                                ProtocolCodec.write(tls.outputStream, message)
-
-                                // Read optional peer response (hello/ack) if any, then close.
-                                try {
-                                    val reply = ProtocolCodec.read(tls.inputStream)
-                                    if (reply != null) {
-                                        Log.d(TAG, "Received reply: ${reply::class.simpleName}")
-                                    }
-                                } catch (e: java.io.EOFException) {
-                                    // Peer closed without replying — normal for one-way sends.
-                                }
-
-                                val latency = (System.nanoTime() - startTime) / 1_000_000
-                                Log.d(TAG, "Sent ${message::class.simpleName} in ${latency}ms")
-
-                                return@withContext Result.success(Unit)
+                        synchronized(stateLock) {
+                            check(!attemptCancelled && !stopped) { "Pairing cancelled" }
+                            pending = tcp
+                        }
+                        device.network?.bindSocket(tcp)
+                        tcp.tcpNoDelay = true
+                        tcp.keepAlive = true
+                        tcp.soTimeout = 15_000
+                        tcp.connect(InetSocketAddress(address, device.port), 5_000)
+                        val identity = DeviceIdentity.get(context)
+                        val ssl = if (requestPairing) identity.makePairingInitiatorSSLContext {} else identity.makeSSLContext()
+                        val connection = ssl.socketFactory.createSocket(tcp, address, device.port, true) as SSLSocket
+                        tls = connection
+                        connection.useClientMode = true
+                        connection.enabledProtocols = connection.supportedProtocols.filter { it == "TLSv1.2" || it == "TLSv1.3" }.toTypedArray()
+                        connection.soTimeout = 15_000
+                        connection.startHandshake()
+                        val cert = connection.session.peerCertificates.firstOrNull() as? X509Certificate
+                            ?: error("Peer did not present a certificate")
+                        val fingerprint = MessageDigest.getInstance("SHA-256").digest(cert.encoded).joinToString("") { "%02x".format(it) }
+                        val wasTrusted = pairingManager.isPaired(fingerprint)
+                        check(requestPairing || wasTrusted) { "Peer is not paired" }
+                        val capabilities = listOf("clipboard", "notification", "approval-v2") + if (requestPairing) listOf("pairing-request") else emptyList()
+                        ProtocolCodec.write(connection.outputStream, ProtocolMessage.Hello(Build.MODEL.ifBlank { "Android" }, capabilities))
+                        connection.outputStream.flush()
+                        val hello = ProtocolCodec.read(connection.inputStream) as? ProtocolMessage.Hello
+                            ?: error("Expected peer hello")
+                        check("approval-v2" in hello.capabilities) { "Update loom on your Mac" }
+                        approvalStage = true
+                        synchronized(stateLock) {
+                            check(!attemptCancelled && !stopped) { "Pairing cancelled" }
+                            if (requestPairing) _connectionStatus.value = ConnectionStatus.AwaitingApproval(device.name)
+                        }
+                        connection.soTimeout = if (requestPairing) 90_000 else 15_000
+                        when (ProtocolCodec.read(connection.inputStream)) {
+                            ProtocolMessage.PairingAccepted -> Unit
+                            ProtocolMessage.PairingDeclined -> error("Pairing declined on your Mac")
+                            else -> error("Mac did not approve the pairing")
+                        }
+                        coroutineContext.ensureActive()
+                        synchronized(stateLock) {
+                            check(!attemptCancelled && !stopped) { "Pairing cancelled" }
+                            if (wasTrusted) check(pairingManager.isPaired(fingerprint)) { "Device was forgotten" }
+                            if (!wasTrusted) {
+                                val session = pairingManager.beginPairing(device.name, null)
+                                pairingManager.observePeerFingerprint(session.id, fingerprint)
+                                pairingManager.confirm(session.id, fingerprint)
+                                newPin = fingerprint
                             }
                         }
-
+                        ProtocolCodec.write(connection.outputStream, ProtocolMessage.PairingCommit)
+                        connection.outputStream.flush()
+                        connection.soTimeout = 15_000
+                        check(ProtocolCodec.read(connection.inputStream) == ProtocolMessage.PairingReady) { "Mac did not finish pairing" }
+                        coroutineContext.ensureActive()
+                        connection.soTimeout = 35_000
+                        val peer = Peer(device.copy(peerFingerprint = fingerprint), fingerprint, connection)
+                        synchronized(stateLock) {
+                            check(!attemptCancelled && !stopped && pairingManager.isPaired(fingerprint))
+                            pending = null
+                            active = peer
+                            _connectionStatus.value = ConnectionStatus.Connected(device.name, fingerprint, peer.device)
+                            transferred = true
+                        }
+                        scope.launch { readPeer(peer) }
+                        scope.launch { heartbeat(peer) }
+                        Log.i("loom.connection", "Authenticated connection established")
+                        return@withContext Result.success(fingerprint)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
                         lastError = e
-                        Log.e(TAG, "Send failed attempt $attempt/$MAX_SEND_ATTEMPTS: $address", e)
-                        if (attempt < MAX_SEND_ATTEMPTS) {
-                            delay(SEND_BACKOFF_BASE_MS * attempt)
+                        Log.w("loom.connection", "Connection attempt failed: ${e.javaClass.simpleName}")
+                        if (approvalStage || synchronized(stateLock) { attemptCancelled || stopped }) break
+                    } finally {
+                        if (!transferred) {
+                            newPin?.let { pairingManager.forget(it) }
+                            runCatching { tls?.close() }
+                            runCatching { tcp.close() }
+                            synchronized(stateLock) { if (pending === tcp) pending = null }
                         }
                     }
                 }
+                Result.failure(lastError)
             }
-
-            Result.failure(
-                lastError ?: IllegalStateException("No reachable addresses")
-            )
-        }
-
-    /**
-     * Starts a background server listener that accepts incoming mutual-TLS connections
-     * and dispatches received protocol messages to [onMessage]. Call once at app startup.
-     */
-    fun startServer(onMessage: (ProtocolMessage) -> Unit) {
-        CoroutineScope(Dispatchers.IO + Job()).launch {
-            val serverSocket = java.net.ServerSocket(0)
-            val localPort = serverSocket.localPort
-            Log.d(TAG, "Server listening on port $localPort")
-
-            while (true) {
-                try {
-                    val client = serverSocket.accept()
-                    client.use { socket ->
-                        val sslContext = createSSLContext()
-                        val sslSocket =
-                            sslContext.socketFactory.createSocket(
-                                socket,
-                                socket.inetAddress.hostAddress,
-                                socket.port,
-                                false // server mode
-                            ) as SSLSocket
-
-                        sslSocket.use { tls ->
-                            tls.useClientMode = false
-                            tls.soTimeout = TIMEOUT
-
-                            val allowedProtocols =
-                                setOf("TLSv1.2", "TLSv1.3")
-
-                            tls.enabledProtocols =
-                                tls.supportedProtocols
-                                    .filter { it in allowedProtocols }
-                                    .toTypedArray()
-
-                            tls.startHandshake()
-
-                            Log.d(TAG, "Incoming TLS connection established")
-
-                            // Continuously read messages from this peer.
-                            while (true) {
-                                try {
-                                    val msg = ProtocolCodec.read(tls.inputStream)
-                                    if (msg != null) {
-                                        mainHandler.post {
-                                            onMessage(msg)
-                                        }
-                                    } else {
-                                        break
-                                    }
-                                } catch (e: java.io.EOFException) {
-                                    break
-                                } catch (e: Exception) {
-                                    Log.e(TAG, "Read error from peer", e)
-                                    break
-                                }
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.e(TAG, "Server accept error", e)
-                }
+        } finally {
+            synchronized(stateLock) {
+                if (active == null) _connectionStatus.value = ConnectionStatus.Disconnected
             }
+            attemptMutex.unlock()
         }
     }
 
-    suspend fun ping(device: Device): Result<Long> =
+    fun cancelPending() {
+        val socket = synchronized(stateLock) {
+            attemptCancelled = true
+            pending.also { pending = null }
+        }
+        runCatching { socket?.close() }
+    }
+
+    fun disconnect(fingerprint: String) {
+        val peer = synchronized(stateLock) { active?.takeIf { it.fingerprint == fingerprint } }
+        if (peer != null) drop(peer)
+    }
+
+    fun stop() {
+        synchronized(stateLock) { stopped = true }
+        cancelPending()
+        synchronized(stateLock) { active }?.let { drop(it) }
+        scope.cancel()
+    }
+
+    override suspend fun sendMessage(device: Device, message: ProtocolMessage): Result<Unit> =
         withContext(Dispatchers.IO) {
-
-            if (!device.isResolved) {
-                return@withContext Result.failure(
-                    IllegalArgumentException(
-                        "Device is not resolved"
-                    )
-                )
+            val peer = synchronized(stateLock) {
+                active?.takeIf { it.fingerprint == device.peerFingerprint }
+            } ?: return@withContext Result.failure(IllegalStateException("No approved connection"))
+            try {
+                write(peer, message)
+                Result.success(Unit)
+            } catch (e: Exception) {
+                drop(peer)
+                Result.failure(e)
             }
-
-            Log.d(TAG, "Target: ${device.name}")
-            Log.d(TAG, "Network: ${device.network}")
-            Log.d(TAG, "Addresses: ${device.addresses}")
-            Log.d(TAG, "Port: ${device.port}")
-
-            var lastError: Exception? = null
-
-            val addresses = device.addresses.sortedBy {
-                if (it.contains(":")) 1 else 0
-            }
-
-            for (address in addresses) {
-
-                coroutineContext.ensureActive()
-
-                try {
-
-                    val startTime = System.nanoTime()
-
-                    Socket(Proxy.NO_PROXY).use { tcpSocket ->
-
-                        device.network?.let { network ->
-
-                            network.bindSocket(tcpSocket)
-
-                            Log.d(
-                                TAG,
-                                "Socket bound to network $network"
-                            )
-                        }
-
-                        tcpSocket.soTimeout = TIMEOUT
-                        tcpSocket.tcpNoDelay = true
-
-                        Log.d(
-                            TAG,
-                            "Connecting to $address:${device.port}"
-                        )
-
-                        tcpSocket.connect(
-                            InetSocketAddress(
-                                address,
-                                device.port
-                            ),
-                            TIMEOUT
-                        )
-
-                        Log.d(TAG, "TCP connected")
-
-                        val sslContext = createSSLContext()
-
-                        val sslSocket =
-                            sslContext.socketFactory.createSocket(
-                                tcpSocket,
-                                address,
-                                device.port,
-                                true
-                            ) as SSLSocket
-
-                        sslSocket.use { tls ->
-
-                            tls.useClientMode = true
-                            tls.soTimeout = TIMEOUT
-
-                            val allowedProtocols =
-                                setOf("TLSv1.2", "TLSv1.3")
-
-                            tls.enabledProtocols =
-                                tls.supportedProtocols
-                                    .filter {
-                                        it in allowedProtocols
-                                    }
-                                    .toTypedArray()
-
-                            Log.d(TAG, "Starting TLS handshake")
-
-                            tls.startHandshake()
-
-                            Log.d(
-                                TAG,
-                                "TLS established: ${tls.session.protocol}"
-                            )
-
-                            Log.d(
-                                TAG,
-                                "Cipher: ${tls.session.cipherSuite}"
-                            )
-
-                            coroutineContext.ensureActive()
-
-                            val output = tls.getOutputStream()
-
-                            output.write(
-                                "PING\n".toByteArray(
-                                    Charsets.UTF_8
-                                )
-                            )
-
-                            output.flush()
-
-                            Log.d(TAG, "Sent encrypted PING")
-
-                            val response = ByteArray(5)
-
-                            DataInputStream(
-                                tls.getInputStream()
-                            ).readFully(response)
-
-                            val message = response.toString(
-                                Charsets.UTF_8
-                            )
-
-                            if (message != "PONG\n") {
-                                throw IllegalStateException(
-                                    "Unexpected response: $message"
-                                )
-                            }
-
-                            val latency =
-                                (System.nanoTime() - startTime) /
-                                        1_000_000
-
-                            Log.d(
-                                TAG,
-                                "Received encrypted PONG in ${latency}ms"
-                            )
-
-                            return@withContext Result.success(
-                                latency
-                            )
-                        }
-                    }
-
-                } catch (e: CancellationException) {
-
-                    throw e
-
-                } catch (e: Exception) {
-
-                    lastError = e
-
-                    Log.e(
-                        TAG,
-                        "Secure connection failed: $address",
-                        e
-                    )
-                }
-            }
-
-            Result.failure(
-                lastError ?: IllegalStateException(
-                    "No reachable addresses"
-                )
-            )
         }
 
-    /**
-     * Bootstraps pairing with a device that is not yet trusted.
-     *
-     * Establishes a mutual-TLS connection whose trust manager accepts only the
-     * single [expectedPeerFingerprint] — narrow, non-permissive trust for the
-     * pairing handshake. Performs a [ProtocolMessage.Hello] exchange so both
-     * sides complete capability negotiation. The peer's certificate fingerprint
-     * has already been verified against [expectedPeerFingerprint] by the trust
-     * manager, so no arbitrary certificate is accepted.
-     *
-     * After the user confirms the fingerprint out of band, the caller should
-     * pin it via [PairingManager.confirm] so subsequent connections use the
-     * ordinary fail-closed [makeSSLContext].
-     */
-    suspend fun pair(
-        device: Device,
-        expectedPeerFingerprint: String,
-    ): Result<Unit> =
-        withContext(Dispatchers.IO) {
+    private fun write(peer: Peer, message: ProtocolMessage) {
+        synchronized(peer.writeLock) {
+            check(synchronized(stateLock) { active === peer } && pairingManager.isPaired(peer.fingerprint))
+            ProtocolCodec.write(peer.socket.outputStream, message)
+            peer.socket.outputStream.flush()
+        }
+    }
 
-            if (!device.isResolved) {
-                return@withContext Result.failure(
-                    IllegalArgumentException("Device is not resolved")
-                )
+    private fun drop(peer: Peer) {
+        synchronized(stateLock) {
+            if (active === peer) {
+                active = null
+                _connectionStatus.value = ConnectionStatus.Disconnected
             }
+        }
+        runCatching { peer.socket.close() }
+    }
 
-            var lastError: Exception? = null
-
-            val addresses = device.addresses.sortedBy {
-                if (it.contains(":")) 1 else 0
-            }
-
-            for (address in addresses) {
-
+    private suspend fun readPeer(peer: Peer) {
+        try {
+            while (true) {
                 coroutineContext.ensureActive()
-
-                try {
-
-                    val startTime = System.nanoTime()
-
-                    Socket(Proxy.NO_PROXY).use { tcpSocket ->
-
-                        device.network?.let { network ->
-                            network.bindSocket(tcpSocket)
+                val message = ProtocolCodec.read(peer.socket.inputStream) ?: break
+                if (!pairingManager.isPaired(peer.fingerprint)) break
+                when (message) {
+                    ProtocolMessage.Ping -> write(peer, ProtocolMessage.Pong)
+                    ProtocolMessage.Pong -> Unit
+                    is ProtocolMessage.Clipboard, is ProtocolMessage.Notification, is ProtocolMessage.NotificationRemoved ->
+                        mainHandler.post {
+                            if (synchronized(stateLock) { active === peer } && pairingManager.isPaired(peer.fingerprint)) onMessage(message)
                         }
-
-                        tcpSocket.soTimeout = TIMEOUT
-                        tcpSocket.tcpNoDelay = true
-
-                        tcpSocket.connect(
-                            InetSocketAddress(address, device.port),
-                            TIMEOUT
-                        )
-
-                        val sslContext =
-                            createPairingSSLContext(expectedPeerFingerprint)
-
-                        val sslSocket =
-                            sslContext.socketFactory.createSocket(
-                                tcpSocket, address, device.port, true
-                            ) as SSLSocket
-
-                        sslSocket.use { tls ->
-
-                            tls.useClientMode = true
-                            tls.soTimeout = TIMEOUT
-
-                            val allowedProtocols =
-                                setOf("TLSv1.2", "TLSv1.3")
-
-                            tls.enabledProtocols =
-                                tls.supportedProtocols
-                                    .filter { it in allowedProtocols }
-                                    .toTypedArray()
-
-                            tls.startHandshake()
-
-                            Log.d(TAG, "Pairing TLS established")
-
-                            ProtocolCodec.write(
-                                tls.outputStream,
-                                ProtocolMessage.Hello(
-                                    name = device.name,
-                                    capabilities = listOf("clipboard", "notification")
-                                )
-                            )
-
-                            val peerMessage = ProtocolCodec.read(tls.inputStream)
-
-                            if (peerMessage !is ProtocolMessage.Hello) {
-                                throw IllegalStateException(
-                                    "Expected hello during pairing, got $peerMessage"
-                                )
-                            }
-
-                            Log.d(
-                                TAG,
-                                "Pairing hello exchange complete with ${peerMessage}"
-                            )
-
-                            val latency = (System.nanoTime() - startTime) / 1_000_000
-                            Log.d(TAG, "Pairing completed in ${latency}ms")
-
-                            return@withContext Result.success(Unit)
-                        }
-                    }
-
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    lastError = e
-                    Log.e(TAG, "Pairing failed: $address", e)
+                    else -> break
                 }
             }
-
-            Result.failure(
-                lastError ?: IllegalStateException("No reachable addresses")
-            )
+        } catch (e: Exception) {
+            Log.i("loom.connection", "Connection ended: ${e.javaClass.simpleName}")
+        } finally {
+            drop(peer)
         }
+    }
+
+    private suspend fun heartbeat(peer: Peer) {
+        try {
+            while (synchronized(stateLock) { active === peer }) {
+                delay(10_000)
+                write(peer, ProtocolMessage.Ping)
+            }
+        } catch (e: Exception) {
+            drop(peer)
+        }
+    }
 }

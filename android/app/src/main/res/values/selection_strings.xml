@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="selection_send_to_mac">Send to Mac</string>
+    <string name="selection_sent">Sent to Mac</string>
+    <string name="selection_empty">No text selected</string>
+    <string name="selection_disabled">Enable clip. in loom first</string>
+    <string name="selection_offline">Your Mac is not connected</string>
+    <string name="selection_sync_stopped">Open loom to resume sync</string>
+    <string name="selection_too_large">Selected text is too large to send</string>
+    <string name="selection_failed">Could not send to Mac</string>
+</resources>

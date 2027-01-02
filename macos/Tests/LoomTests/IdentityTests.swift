@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import loom
 
@@ -104,4 +105,24 @@ struct DeviceIdentityTests {
         let unknown = String(repeating: "00", count: 32)
         #expect(!DeviceIdentity.shared.isTrusted(unknown))
     }
+}
+
+
+@Test func derEncodesNestedSequenceAndSetLengths() {
+    let der = DERBuilder()
+    der.beginSequence()
+    der.beginSet()
+    der.writeInteger(1)
+    der.endSequence()
+    der.endSequence()
+    #expect(Array(der.data()) == [0x30, 0x05, 0x31, 0x03, 0x02, 0x01, 0x01])
+}
+
+@Test func derEncodesLongSequenceLength() {
+    let der = DERBuilder()
+    der.beginSequence()
+    der.writeRaw(Data(repeating: 0, count: 128))
+    der.endSequence()
+    #expect(Array(der.data().prefix(3)) == [0x30, 0x81, 0x80])
+    #expect(der.data().count == 131)
 }

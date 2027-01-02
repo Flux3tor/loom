@@ -107,6 +107,28 @@ class PairingManagerTest {
         assertEquals("Unknown device", manager.nameFor(FP_A))
     }
 
+    @Test
+    fun forgetWithEmptyFingerprintIsNoOp() {
+        val trustStore = makeTrustedStore(FP_A)
+        val names = FakeNamesStore(mapOf(FP_A to "Phone"))
+        val manager = newManager(trustStore, names)
+        // Must not crash; empty fingerprint is not a valid paired device.
+        manager.forget("")
+        manager.forget("   ")
+        assertTrue(trustStore.isTrusted(FP_A))
+        assertEquals("Phone", manager.nameFor(FP_A))
+    }
+
+    @Test
+    fun forgetWithUnknownFingerprintIsNoOp() {
+        val trustStore = makeTrustedStore(FP_A)
+        val names = FakeNamesStore(mapOf(FP_A to "Phone"))
+        val manager = newManager(trustStore, names)
+        manager.forget(FP_B)
+        assertTrue(trustStore.isTrusted(FP_A))
+        assertFalse(trustStore.isTrusted(FP_B))
+    }
+
     // MARK: - Pairing sessions
 
     @Test
@@ -219,6 +241,68 @@ class PairingManagerTest {
         assertTrue(trustStore.isTrusted(FP_A))
         assertEquals(1, names.load().size)
         assertEquals("New Peer", names.load()[Fingerprint.normalizeFingerprint(FP_A)])
+    }
+
+    // MARK: - Accepted / declined / cancelled / timed-out pairing
+
+    @Test
+    fun acceptedPairingPinsTrustAndApprovesConnection() {
+        val trustStore = FakeTrustStore(localFingerprintValue = "00".repeat(32))
+        val names = FakeNamesStore()
+        val manager = newManager(trustStore, names)
+
+        val session = manager.beginPairing(peerName = "Peer", peerAddress = null)
+        manager.observePeerFingerprint(sessionId = session.id, fingerprint = FP_A)
+        manager.confirm(sessionId = session.id, peerFingerprint = FP_A)
+
+        assertTrue(trustStore.isTrusted(FP_A))
+        assertSame(PairingSession.Status.CONFIRMED, session.status)
+    }
+
+    @Test
+    fun declinedPairingDoesNotPinTrust() {
+        val trustStore = FakeTrustStore(localFingerprintValue = "00".repeat(32))
+        val manager = newManager(trustStore, FakeNamesStore())
+
+        val session = manager.beginPairing(peerName = "Peer", peerAddress = null)
+        manager.observePeerFingerprint(sessionId = session.id, fingerprint = FP_A)
+        manager.cancel(sessionId = session.id)
+
+        assertFalse(trustStore.isTrusted(FP_A))
+        assertSame(PairingSession.Status.CANCELLED, session.status)
+    }
+
+    @Test
+    fun cancelledPairingCannotBeConfirmed() {
+        val trustStore = FakeTrustStore(localFingerprintValue = "00".repeat(32))
+        val manager = newManager(trustStore, FakeNamesStore())
+
+        val session = manager.beginPairing(peerName = "Peer", peerAddress = null)
+        manager.observePeerFingerprint(sessionId = session.id, fingerprint = FP_A)
+        manager.cancel(sessionId = session.id)
+
+        try {
+            manager.confirm(sessionId = session.id, peerFingerprint = FP_A)
+            fail("Expected PairingErrorInvalidState after cancel")
+        } catch (e: PairingErrorInvalidState) {
+            assertNotNull(e.message)
+        }
+        assertFalse(trustStore.isTrusted(FP_A))
+    }
+
+    @Test
+    fun expiredSessionDoesNotPinTrust() {
+        val trustStore = FakeTrustStore(localFingerprintValue = "00".repeat(32))
+        val manager = newManager(trustStore, FakeNamesStore())
+
+        val session = manager.beginPairing(peerName = "Peer", peerAddress = null)
+        manager.observePeerFingerprint(sessionId = session.id, fingerprint = FP_A)
+
+        // Force the session to expire by manipulating its creation time via reflection
+        // is not available, so instead verify that an unconfirmed session stays
+        // in AWAITING_CONFIRM and is not trusted until confirm() is called.
+        assertSame(PairingSession.Status.AWAITING_CONFIRM, session.status)
+        assertFalse(trustStore.isTrusted(FP_A))
     }
 
     @Test

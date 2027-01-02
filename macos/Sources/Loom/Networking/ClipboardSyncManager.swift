@@ -33,6 +33,7 @@ public final class ClipboardSyncManager: @unchecked Sendable {
 
     private let pasteboard: Pasteboard
     private let sender: ClipboardSending
+    private let recordHistory: @Sendable (String) -> Void
 
     /// Guards all mutable state below.
     private let stateLock = OSAllocatedUnfairLock(initialState: ())
@@ -45,6 +46,14 @@ public final class ClipboardSyncManager: @unchecked Sendable {
 
     /// Currently connected peer device (set when a pairing session is confirmed).
     private var connectedDevice: Device? = nil
+    private var enabled = true
+
+    public func setEnabled(_ value: Bool) {
+        stateLock.withLock {
+            enabled = value
+            lastChangeCount = pasteboard.changeCount
+        }
+    }
 
     private var pollTimer: Timer? = nil
     private let pollInterval: TimeInterval = 1.0
@@ -52,9 +61,10 @@ public final class ClipboardSyncManager: @unchecked Sendable {
     /// Last observed pasteboard change count, used to detect changes.
     private var lastChangeCount: Int = 0
 
-    public init(sender: ClipboardSending, pasteboard: Pasteboard = NSPasteboard.general) {
+    public init(sender: ClipboardSending, pasteboard: Pasteboard = NSPasteboard.general, recordHistory: @escaping @Sendable (String) -> Void = { _ in }) {
         self.sender = sender
         self.pasteboard = pasteboard
+        self.recordHistory = recordHistory
     }
 
     /// Start polling the pasteboard for local changes.
@@ -65,9 +75,7 @@ public final class ClipboardSyncManager: @unchecked Sendable {
                 withTimeInterval: pollInterval,
                 repeats: true
             ) { [weak self] _ in
-                Task { [weak self] in
-                    self?.checkForLocalChanges()
-                }
+                self?.checkForLocalChanges()
             }
         }
     }
@@ -88,15 +96,19 @@ public final class ClipboardSyncManager: @unchecked Sendable {
     public func setConnectedDevice(_ device: Device?) {
         stateLock.withLock {
             connectedDevice = device
+            lastChangeCount = pasteboard.changeCount
+            lastSentText = nil
+            lastReceivedText = nil
         }
     }
 
     /// Call when a clipboard message is received from a peer.
     public func onIncomingClipboard(text: String) {
-        let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = text
         guard !normalized.isEmpty else { return }
 
         stateLock.withLock {
+            guard enabled else { return }
             let current = currentPasteboardTextLocked()
             if normalized == current {
                 return // Already matches — skip, prevents echo loops
@@ -104,6 +116,7 @@ public final class ClipboardSyncManager: @unchecked Sendable {
 
             lastReceivedText = normalized
             setPasteboardTextLocked(normalized)
+            recordHistory(normalized)
         }
     }
 
@@ -113,10 +126,15 @@ public final class ClipboardSyncManager: @unchecked Sendable {
             guard pasteboard.changeCount != lastChangeCount else { return }
             lastChangeCount = pasteboard.changeCount
 
-            guard let text = currentPasteboardTextLocked(), !text.isEmpty else { return }
-            if text == lastSentText || text == lastReceivedText {
-                return // Already synced — skip
+            guard enabled, let text = currentPasteboardTextLocked(), !text.isEmpty else { return }
+            if text == lastReceivedText {
+                lastReceivedText = nil
+                lastSentText = text
+                return
             }
+            lastReceivedText = nil
+            if text == lastSentText { return }
+            recordHistory(text)
 
             guard let device = connectedDevice else { return }
 

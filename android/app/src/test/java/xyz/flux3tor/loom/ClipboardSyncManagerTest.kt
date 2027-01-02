@@ -88,16 +88,15 @@ class ClipboardSyncManagerTest {
     }
 
     @Test
-    fun incomingClipboardTrailingWhitespaceIsNormalized() {
+    fun incomingClipboardTrailingWhitespaceIsPreserved() {
         val clipboard = FakeClipboard().apply { setText("new") }
         val sender = FakeSender()
         val manager = ClipboardSyncManager(clipboard = clipboard, sender = sender)
 
-        // "new \n" normalizes to "new", which matches the local clipboard.
         manager.onIncomingClipboard(message("new \n"))
 
-        assertEquals("new", clipboard.getText())
-        assertEquals(1, clipboard.setTextCalls) // from setup only; inbound was ignored
+        assertEquals("new \n", clipboard.getText())
+        assertEquals(2, clipboard.setTextCalls)
     }
 
     @Test

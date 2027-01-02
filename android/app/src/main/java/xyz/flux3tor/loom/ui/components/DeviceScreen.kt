@@ -1,223 +1,131 @@
 package xyz.flux3tor.loom.ui.components
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import xyz.flux3tor.loom.models.Device
+import xyz.flux3tor.loom.R
 import xyz.flux3tor.loom.networking.ClipboardSyncManager
 import xyz.flux3tor.loom.networking.ConnectionManager
+import xyz.flux3tor.loom.networking.ConnectionStatus
 import xyz.flux3tor.loom.networking.NotificationSyncManager
 import xyz.flux3tor.loom.networking.PairingManager
-
-private val Surface = Color(0xFF1C1C1C)
-private val Muted = Color(0xFF909090)
-private val Foreground = Color(0xFFF5F5F5)
+import xyz.flux3tor.loom.ui.theme.*
 
 @Composable
 fun DeviceScreen(
+    onPair: () -> Unit,
     connectionManager: ConnectionManager,
     clipboardSync: ClipboardSyncManager?,
-    notificationSync: NotificationSyncManager?,
-    onDismiss: () -> Unit
+    notificationSync: NotificationSyncManager?
 ) {
     val context = LocalContext.current
     val pairingManager = remember { PairingManager.get(context) }
-
-    val pairedDevices by remember {
-        mutableStateOf(pairingManager.pairedDevices.toMutableList())
-    }
-    var renameDialogOpen by remember { mutableStateOf(false) }
-    var renameFingerprint by remember { mutableStateOf("") }
+    val pairedDevices by pairingManager.devices.collectAsState()
+    val connectionStatus by connectionManager.connectionStatus.collectAsState()
+    val connected = connectionStatus as? ConnectionStatus.Connected
+    val canPair = connectionStatus is ConnectionStatus.Disconnected
+    var renameFingerprint by remember { mutableStateOf<String?>(null) }
     var renameInput by remember { mutableStateOf("") }
-    var forgetDialogOpen by remember { mutableStateOf(false) }
-    var forgetFingerprint by remember { mutableStateOf("") }
+    var forgetFingerprint by remember { mutableStateOf<String?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
-    var messageSuccess by remember { mutableStateOf<Boolean?>(null) }
 
-    fun refresh() {
-        pairedDevices.clear()
-        pairedDevices.addAll(pairingManager.pairedDevices)
+    renameFingerprint?.let { fingerprint ->
+        AlertDialog(
+            onDismissRequest = { renameFingerprint = null },
+            containerColor = Surface,
+            title = { Text("Rename device") },
+            text = {
+                OutlinedTextField(renameInput, { renameInput = it }, label = { Text("Device name") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth())
+            },
+            confirmButton = {
+                TextButton(enabled = renameInput.isNotBlank(), onClick = {
+                    message = runCatching { pairingManager.rename(fingerprint, renameInput.trim()) }
+                        .fold({ "Device renamed." }, { "Could not rename device." })
+                    renameFingerprint = null
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { renameFingerprint = null }) { Text("Cancel") } }
+        )
+    }
+    forgetFingerprint?.let { fingerprint ->
+        val name = pairedDevices.firstOrNull { it.fingerprint == fingerprint }?.name.orEmpty()
+        AlertDialog(
+            onDismissRequest = { forgetFingerprint = null },
+            containerColor = Surface,
+            title = { Text("Forget device?") },
+            text = { Text("Remove trust for \"$name\"? You will need to pair again to sync.", color = Muted) },
+            confirmButton = {
+                TextButton(onClick = {
+                    message = runCatching {
+                        pairingManager.forget(fingerprint)
+                        connectionManager.disconnect(fingerprint)
+                    }.fold({ "Device forgotten." }, { "Could not forget device." })
+                    forgetFingerprint = null
+                }) { Text("Forget") }
+            },
+            dismissButton = { TextButton(onClick = { forgetFingerprint = null }) { Text("Cancel") } }
+        )
     }
 
-    AlertDialog(
-        onDismissRequest = { renameDialogOpen = false },
-        title = { Text("Rename device") },
-        text = {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                TextField(
-                    value = renameInput,
-                    onValueChange = { renameInput = it },
-                    label = { Text("New name") },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = {
-                    pairingManager.rename(renameFingerprint, renameInput)
-                    refresh()
-                    renameDialogOpen = false
-                    renameInput = ""
-                    message = "Renamed."
-                    messageSuccess = true
-                }
-            ) {
-                Text("Save")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = { renameDialogOpen = false; renameInput = "" }) {
-                Text("Cancel")
-            }
-        }
-    )
-
-    AlertDialog(
-        onDismissRequest = { forgetDialogOpen = false },
-        title = { Text("Forget device") },
-        text = {
-            Text(
-                text = "Remove trust for \"${
-                    pairedDevices.firstOrNull { it.fingerprint == forgetFingerprint }?.name
-                        ?: forgetFingerprint
-                }\"? This cannot be undone; you will need to pair again.",
-                fontSize = 14.sp,
-                color = Foreground
-            )
-        },
-        confirmButton = {
-            TextButton(
-                onClick = {
-                    pairingManager.forget(forgetFingerprint)
-                    refresh()
-                    forgetDialogOpen = false
-                    message = "Device forgotten."
-                    messageSuccess = true
-                },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = Color(0xFFF87171),
-                    contentColor = Color(0xFF101010)
-                )
-            ) {
-                Text("Forget")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = { forgetDialogOpen = false }) {
-                Text("Cancel")
-            }
-        }
-    )
-
-    Column(
-        modifier = Modifier.fillMaxSize().padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+    LazyColumn(
+        Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 24.dp, bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Text(
-            text = "Devices",
-            fontSize = 32.sp,
-            fontWeight = FontWeight.Bold,
-            color = Foreground
-        )
-
-        message?.let { msg ->
-            Text(
-                text = msg,
-                fontSize = 13.sp,
-                color = if (messageSuccess == true) Color(0xFF4ADE80) else Color(0xFFF87171)
-            )
+        item {
+            PageHeading("Devices", "Manage your trusted Macs.")
         }
-
         if (pairedDevices.isEmpty()) {
-            Text(
-                text = "No paired devices yet. Pair a device from the Home screen.",
-                fontSize = 14.sp,
-                color = Muted
-            )
+            item {
+                LoomCard {
+                    EmptyState(R.drawable.ic_devices, "No paired devices", "Connect your Mac to begin syncing.",
+                        action = { PrimaryAction("Pair a device", onPair, enabled = canPair, icon = R.drawable.ic_pair) })
+                }
+            }
         } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                items(
-                    items = pairedDevices,
-                    key = { it.fingerprint }
-                ) { device ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(Surface, RoundedCornerShape(12.dp))
-                            .padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = device.name,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = Foreground
-                            )
-                            Text(
-                                text = device.fingerprint.chunked(4).joinToString(" "),
-                                fontSize = 11.sp,
-                                color = Muted
-                            )
-                            Row(
-                                modifier = Modifier.padding(top = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                TextButton(
-                                    onClick = {
-                                        renameFingerprint = device.fingerprint
-                                        renameInput = device.name
-                                        renameDialogOpen = true
-                                    }
-                                ) {
-                                    Text("Rename")
-                                }
-                                TextButton(
-                                    onClick = {
-                                        forgetFingerprint = device.fingerprint
-                                        forgetDialogOpen = true
-                                    }
-                                ) {
-                                    Text("Forget")
-                                }
+            item { SectionLabel("Paired devices") }
+            items(pairedDevices, key = { it.fingerprint }) { device ->
+                var menuOpen by remember { mutableStateOf(false) }
+                val active = connected?.peerFingerprint == device.fingerprint
+                LoomCard {
+                    Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        IconTile(R.drawable.ic_devices)
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Text(device.name, style = MaterialTheme.typography.titleMedium, color = Foreground)
+                            StatusPill(if (active) "Connected" else "Offline", active)
+                        }
+                        Box {
+                            IconButton(onClick = { menuOpen = true }) {
+                                Icon(painterResource(R.drawable.ic_more), "Actions for ${device.name}", tint = Muted)
+                            }
+                            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }, containerColor = Surface) {
+                                DropdownMenuItem(text = { Text("Rename") }, onClick = {
+                                    menuOpen = false
+                                    renameInput = device.name
+                                    renameFingerprint = device.fingerprint
+                                })
+                                DropdownMenuItem(text = { Text("Forget") }, onClick = {
+                                    menuOpen = false
+                                    forgetFingerprint = device.fingerprint
+                                })
                             }
                         }
                     }
                 }
             }
+            item {
+                if (connected == null) PrimaryAction("Pair another device", onPair,
+                    modifier = Modifier.fillMaxWidth(), enabled = canPair, icon = R.drawable.ic_pair)
+            }
         }
-
-        Spacer(modifier = Modifier.weight(1f))
-
-        Button(
-            onClick = { onDismiss() },
-            modifier = Modifier.fillMaxWidth(),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = Surface,
-                contentColor = Foreground
-            )
-        ) {
-            Text("Done")
-        }
+        message?.let { text -> item { Text(text, color = Muted, style = MaterialTheme.typography.bodyMedium) } }
     }
 }

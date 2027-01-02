@@ -53,6 +53,9 @@ public final class DeviceIdentity: @unchecked Sendable {
     private let keyTag = "xyz.flux3tor.loom.identity.key"
     private let certTag = "xyz.flux3tor.loom.identity.cert"
     private let peerPinsKey = "xyz.flux3tor.loom.trustedPeers"
+    private var accessGroup: String {
+        Bundle.main.bundleIdentifier ?? "xyz.flux3tor.loom"
+    }
 
     private var _fingerprint: String = ""
     private var _trustedPeers: Set<String> = []
@@ -82,7 +85,7 @@ public final class DeviceIdentity: @unchecked Sendable {
 
     func addTrustedPeer(_ fingerprint: String) throws {
         let normalized = try DeviceIdentity.normalizeFingerprint(fingerprint)
-        queue.async(flags: .barrier) {
+        queue.sync(flags: .barrier) {
             self._trustedPeers.insert(normalized)
             self.persistTrustedPeers()
         }
@@ -90,7 +93,7 @@ public final class DeviceIdentity: @unchecked Sendable {
 
     func removeTrustedPeer(_ fingerprint: String) throws {
         let normalized = try DeviceIdentity.normalizeFingerprint(fingerprint)
-        queue.async(flags: .barrier) {
+        queue.sync(flags: .barrier) {
             self._trustedPeers.remove(normalized)
             self.persistTrustedPeers()
         }
@@ -121,11 +124,19 @@ public final class DeviceIdentity: @unchecked Sendable {
 
         sec_protocol_options_set_local_identity(securityOptions, localIdentity)
         sec_protocol_options_set_min_tls_protocol_version(securityOptions, .TLSv12)
+        sec_protocol_options_set_peer_authentication_required(securityOptions, true)
+
+        // Use a dedicated queue for the verify callback so it never runs on
+        // `queue` itself — calling `isTrusted()` (which does `queue.sync`) from
+        // within a block already executing on `queue` would deadlock.
+        let verifyQueue = DispatchQueue(
+            label: "xyz.flux3tor.loom.identity.verify"
+        )
 
         sec_protocol_options_set_verify_block(
             securityOptions,
             { _, trust, completion in
-                let secTrust = unsafeBitCast(trust, to: SecTrust.self)
+                let secTrust = sec_trust_copy_ref(trust).takeRetainedValue()
                 guard SecTrustGetCertificateCount(secTrust) > 0,
                       let peerCert = SecTrustGetCertificateAtIndex(secTrust, 0) else {
                     completion(false)
@@ -137,7 +148,108 @@ public final class DeviceIdentity: @unchecked Sendable {
 
                 completion(isTrusted)
             },
-            queue
+            verifyQueue
+        )
+
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+
+        return NWParameters(tls: tlsOptions, tcp: tcpOptions)
+    }
+
+    /// Returns `NWParameters` for bootstrapping a new pairing from the initiator
+    /// side. Presents the local identity (mutual TLS) and accepts any peer
+    /// certificate, reporting its fingerprint via `onPeerFingerprint`. Used when
+    /// the peer's fingerprint is not known in advance; the application layer
+    /// confirms the fingerprint out of band before pinning trust.
+    func makePairingInitiatorTLSParameters(
+        onPeerFingerprint: @escaping @Sendable (String) -> Void
+    ) throws -> NWParameters {
+        let identityRef = try queue.sync { try loadSecIdentity() }
+
+        guard let localIdentity = sec_identity_create(identityRef) else {
+            throw DeviceIdentityError.identityCreationFailed(-1)
+        }
+
+        let tlsOptions = NWProtocolTLS.Options()
+        let securityOptions = tlsOptions.securityProtocolOptions
+
+        sec_protocol_options_set_local_identity(securityOptions, localIdentity)
+        sec_protocol_options_set_min_tls_protocol_version(securityOptions, .TLSv12)
+        sec_protocol_options_set_peer_authentication_required(securityOptions, true)
+
+        let verifyQueue = DispatchQueue(
+            label: "xyz.flux3tor.loom.identity.pairingInitiatorVerify"
+        )
+
+        sec_protocol_options_set_verify_block(
+            securityOptions,
+            { _, trust, completion in
+                let secTrust = sec_trust_copy_ref(trust).takeRetainedValue()
+                guard SecTrustGetCertificateCount(secTrust) > 0,
+                      let peerCert = SecTrustGetCertificateAtIndex(secTrust, 0) else {
+                    completion(false)
+                    return
+                }
+
+                let peerFingerprint = self.certificateFingerprint(peerCert)
+                onPeerFingerprint(peerFingerprint)
+                // Accept any peer during pairing initiation; the application layer
+                // verifies the fingerprint before pinning trust.
+                completion(true)
+            },
+            verifyQueue
+        )
+
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+
+        return NWParameters(tls: tlsOptions, tcp: tcpOptions)
+    }
+
+    /// Returns `NWParameters` for a listener that accepts pairing connections
+    /// from any peer during pairing mode. The verify block accepts any peer
+    /// certificate and reports its fingerprint via `onPeerFingerprint`; the
+    /// application layer verifies the pairing token and fingerprint before
+    /// pinning trust. Normal sync connections continue to use the fail-closed
+    /// `makeTLSParameters()`.
+    func makePairingListenerTLSParameters(
+        onPeerFingerprint: @escaping @Sendable (String) -> Void
+    ) throws -> NWParameters {
+        let identityRef = try queue.sync { try loadSecIdentity() }
+
+        guard let localIdentity = sec_identity_create(identityRef) else {
+            throw DeviceIdentityError.identityCreationFailed(-1)
+        }
+
+        let tlsOptions = NWProtocolTLS.Options()
+        let securityOptions = tlsOptions.securityProtocolOptions
+
+        sec_protocol_options_set_local_identity(securityOptions, localIdentity)
+        sec_protocol_options_set_min_tls_protocol_version(securityOptions, .TLSv12)
+        sec_protocol_options_set_peer_authentication_required(securityOptions, true)
+
+        let verifyQueue = DispatchQueue(
+            label: "xyz.flux3tor.loom.identity.pairingListenerVerify"
+        )
+
+        sec_protocol_options_set_verify_block(
+            securityOptions,
+            { _, trust, completion in
+                let secTrust = sec_trust_copy_ref(trust).takeRetainedValue()
+                guard SecTrustGetCertificateCount(secTrust) > 0,
+                      let peerCert = SecTrustGetCertificateAtIndex(secTrust, 0) else {
+                    completion(false)
+                    return
+                }
+
+                let peerFingerprint = self.certificateFingerprint(peerCert)
+                onPeerFingerprint(peerFingerprint)
+                // Accept any peer during pairing mode; the application layer
+                // verifies the pairing token and fingerprint before pinning.
+                completion(true)
+            },
+            verifyQueue
         )
 
         let tcpOptions = NWProtocolTCP.Options()
@@ -164,11 +276,16 @@ public final class DeviceIdentity: @unchecked Sendable {
 
         sec_protocol_options_set_local_identity(securityOptions, localIdentity)
         sec_protocol_options_set_min_tls_protocol_version(securityOptions, .TLSv12)
+        sec_protocol_options_set_peer_authentication_required(securityOptions, true)
+
+        let verifyQueue = DispatchQueue(
+            label: "xyz.flux3tor.loom.identity.pairingVerify"
+        )
 
         sec_protocol_options_set_verify_block(
             securityOptions,
             { _, trust, completion in
-                let secTrust = unsafeBitCast(trust, to: SecTrust.self)
+                let secTrust = sec_trust_copy_ref(trust).takeRetainedValue()
                 guard SecTrustGetCertificateCount(secTrust) > 0,
                       let peerCert = SecTrustGetCertificateAtIndex(secTrust, 0) else {
                     completion(false)
@@ -178,7 +295,7 @@ public final class DeviceIdentity: @unchecked Sendable {
                 let peerFingerprint = DeviceIdentity.shared.certificateFingerprint(peerCert)
                 completion(peerFingerprint == expected)
             },
-            queue
+            verifyQueue
         )
 
         let tcpOptions = NWProtocolTCP.Options()
@@ -190,118 +307,141 @@ public final class DeviceIdentity: @unchecked Sendable {
     // MARK: - Private
 
     private func loadExistingIdentity() throws -> String? {
-        let query: [String: Any] = [
+        guard let identity = try findIdentity() else { return nil }
+        var certificate: SecCertificate?
+        let status = SecIdentityCopyCertificate(identity, &certificate)
+        guard status == errSecSuccess, let certificate else {
+            throw DeviceIdentityError.identityNotFound(status)
+        }
+        return certificateFingerprint(certificate)
+    }
+
+    private func findIdentity() throws -> SecIdentity? {
+        let certQuery: [String: Any] = [
             kSecClass as String: kSecClassCertificate,
-            kSecAttrApplicationTag as String: certTag.data(using: .utf8)!,
+            kSecAttrLabel as String: certTag,
             kSecReturnRef as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
-
         var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-
-        if status == errSecItemNotFound {
-            return nil
+        let status = SecItemCopyMatching(certQuery as CFDictionary, &result)
+        if status == errSecSuccess, let result {
+            guard CFGetTypeID(result) == SecCertificateGetTypeID() else {
+                throw DeviceIdentityError.identityNotFound(errSecParam)
+            }
+            let certificate = unsafeDowncast(result, to: SecCertificate.self)
+            var identity: SecIdentity?
+            let identityStatus = SecIdentityCreateWithCertificate(nil, certificate, &identity)
+            guard identityStatus == errSecSuccess, let identity else {
+                throw DeviceIdentityError.identityNotFound(identityStatus)
+            }
+            return identity
         }
-        guard status == errSecSuccess,
-              let certificate = result.map({ unsafeDowncast($0, to: SecCertificate.self) }) else {
+        guard status == errSecItemNotFound else {
             throw DeviceIdentityError.identityNotFound(status)
         }
-
-        self._fingerprint = certificateFingerprint(certificate)
-        return self._fingerprint
+        let legacyQuery: [String: Any] = [
+            kSecClass as String: kSecClassIdentity,
+            kSecAttrApplicationTag as String: certTag.data(using: .utf8)!,
+            kSecAttrAccessGroup as String: accessGroup,
+            kSecReturnRef as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        result = nil
+        let legacyStatus = SecItemCopyMatching(legacyQuery as CFDictionary, &result)
+        if legacyStatus == errSecSuccess, let result {
+            guard CFGetTypeID(result) == SecIdentityGetTypeID() else {
+                throw DeviceIdentityError.identityNotFound(errSecParam)
+            }
+            return unsafeDowncast(result, to: SecIdentity.self)
+        }
+        if legacyStatus == errSecItemNotFound || legacyStatus == errSecParam || legacyStatus == errSecMissingEntitlement {
+            return nil
+        }
+        throw DeviceIdentityError.identityNotFound(legacyStatus)
     }
 
     private func generateIdentity() throws {
-        let keyParams: [String: Any] = [
-            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
-            kSecAttrKeySizeInBits as String: 256,
-            kSecPrivateKeyAttrs as String: [
-                kSecAttrIsPermanent as String: true,
-                kSecAttrApplicationTag as String: keyTag.data(using: .utf8)!,
-                kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-            ]
+        let keyQuery: [String: Any] = [
+            kSecClass as String: kSecClassKey,
+            kSecAttrApplicationTag as String: Data(keyTag.utf8),
+            kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
+            kSecReturnRef as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
         ]
-
-        var error: Unmanaged<CFError>?
-        guard let privateKey = SecKeyCreateRandomKey(keyParams as CFDictionary, &error) else {
-            throw DeviceIdentityError.keyGenerationFailed(
-                OSStatus(error.map { CFErrorGetCode($0.takeRetainedValue()) } ?? -1)
-            )
+        var existing: CFTypeRef?
+        let status = SecItemCopyMatching(keyQuery as CFDictionary, &existing)
+        let privateKey: SecKey
+        if status == errSecSuccess, let existing {
+            guard CFGetTypeID(existing) == SecKeyGetTypeID() else {
+                throw DeviceIdentityError.keyGenerationFailed(errSecParam)
+            }
+            privateKey = unsafeDowncast(existing, to: SecKey.self)
+        } else if status == errSecItemNotFound {
+            let keyParams: [String: Any] = [
+                kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+                kSecAttrKeySizeInBits as String: 256,
+                kSecPrivateKeyAttrs as String: [
+                    kSecAttrIsPermanent as String: true,
+                    kSecAttrApplicationTag as String: Data(keyTag.utf8),
+                    kSecAttrLabel as String: keyTag
+                ]
+            ]
+            var error: Unmanaged<CFError>?
+            guard let generated = SecKeyCreateRandomKey(keyParams as CFDictionary, &error) else {
+                throw DeviceIdentityError.keyGenerationFailed(OSStatus(error.map { CFErrorGetCode($0.takeRetainedValue()) } ?? -1))
+            }
+            privateKey = generated
+        } else {
+            throw DeviceIdentityError.keyGenerationFailed(status)
         }
-
         guard let publicKey = SecKeyCopyPublicKey(privateKey) else {
             throw DeviceIdentityError.keyGenerationFailed(-1)
         }
-
-        let certData = try createSelfSignedCertificate(
-            privateKey: privateKey,
-            publicKey: publicKey
-        )
-
+        let certData = try createSelfSignedCertificate(privateKey: privateKey, publicKey: publicKey)
         guard let certificate = SecCertificateCreateWithData(nil, certData as CFData) else {
-            throw DeviceIdentityError.certificateCreationFailed(
-                "Could not create SecCertificate from DER"
-            )
+            throw DeviceIdentityError.certificateCreationFailed("Invalid certificate DER")
         }
-
         let certQuery: [String: Any] = [
             kSecClass as String: kSecClassCertificate,
-            kSecAttrApplicationTag as String: certTag.data(using: .utf8)!,
-            kSecValueData as String: certData,
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            kSecAttrLabel as String: certTag,
+            kSecValueRef as String: certificate
         ]
-
         let addStatus = SecItemAdd(certQuery as CFDictionary, nil)
         guard addStatus == errSecSuccess || addStatus == errSecDuplicateItem else {
             throw DeviceIdentityError.keychainSaveFailed(addStatus)
         }
-
-        self._fingerprint = certificateFingerprint(certificate)
+        guard let fingerprint = try loadExistingIdentity() else {
+            throw DeviceIdentityError.identityNotFound(errSecItemNotFound)
+        }
+        self._fingerprint = fingerprint
     }
 
     private func deleteIdentityFromKeychain() {
         let certQuery: [String: Any] = [
             kSecClass as String: kSecClassCertificate,
-            kSecAttrApplicationTag as String: certTag.data(using: .utf8)!
+            kSecAttrLabel as String: certTag
         ]
         SecItemDelete(certQuery as CFDictionary)
-
+        let legacyCertQuery: [String: Any] = [
+            kSecClass as String: kSecClassCertificate,
+            kSecAttrApplicationTag as String: Data(certTag.utf8),
+            kSecAttrAccessGroup as String: accessGroup
+        ]
+        SecItemDelete(legacyCertQuery as CFDictionary)
         let keyQuery: [String: Any] = [
             kSecClass as String: kSecClassKey,
-            kSecAttrApplicationTag as String: keyTag.data(using: .utf8)!
+            kSecAttrApplicationTag as String: Data(keyTag.utf8),
+            kSecAttrKeyClass as String: kSecAttrKeyClassPrivate
         ]
         SecItemDelete(keyQuery as CFDictionary)
     }
 
     private func loadSecIdentity() throws -> SecIdentity {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassCertificate,
-            kSecAttrApplicationTag as String: certTag.data(using: .utf8)!,
-            kSecReturnRef as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-
-        guard status == errSecSuccess,
-              let certificate = result.map({ unsafeDowncast($0, to: SecCertificate.self) }) else {
-            throw DeviceIdentityError.identityNotFound(status)
+        guard let identity = try findIdentity() else {
+            throw DeviceIdentityError.identityNotFound(errSecItemNotFound)
         }
-
-        var identity: SecIdentity?
-        let identityStatus = SecIdentityCreateWithCertificate(
-            nil,
-            certificate,
-            &identity
-        )
-
-        guard identityStatus == errSecSuccess, let identityRef = identity else {
-            throw DeviceIdentityError.identityCreationFailed(identityStatus)
-        }
-
-        return identityRef
+        return identity
     }
 
     private func loadTrustedPeers() {
@@ -356,7 +496,7 @@ public final class DeviceIdentity: @unchecked Sendable {
         privateKey: SecKey,
         publicKey: SecKey
     ) throws -> Data {
-        let serialNumber = Self.randomSerialNumber()
+        let serialNumber = try Self.randomSerialNumber()
         let subject = Self.distinguishedName()
         let now = Date()
         let calendar = Calendar.current
@@ -393,16 +533,19 @@ public final class DeviceIdentity: @unchecked Sendable {
 
     // MARK: - X.509 DER construction
 
-    private static func randomSerialNumber() -> Data {
+    private static func randomSerialNumber() throws -> Data {
         var bytes = [UInt8](repeating: 0, count: 20)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            throw DeviceIdentityError.certificateCreationFailed("Random serial generation failed")
+        }
+        bytes[0] = (bytes[0] & 0x7f) | 1
         return Data(bytes)
     }
 
     private static func distinguishedName() -> Data {
         let der = DERBuilder()
         der.beginSequence() // Sequence
-        der.beginSequence() // Set
+        der.beginSet()
         der.beginSequence() // Sequence (AttributeTypeAndValue)
         der.writeObjectIdentifier("2.5.4.3") // CN
         der.writePrintableString("loom")
@@ -450,14 +593,14 @@ public final class DeviceIdentity: @unchecked Sendable {
 
         // subjectPublicKeyInfo
         der.beginSequence()
-        der.writeObjectIdentifier("1.2.840.10045.2.1") // EC public key
-        der.beginSequence() // named curve prime256v1
-        der.writeObjectIdentifier("1.2.840.10045.3.1.7")
-        der.endSequence()
+        der.beginSequence() // AlgorithmIdentifier
+        der.writeObjectIdentifier("1.2.840.10045.2.1") // EC public key algorithm (id-ecPublicKey)
+        der.writeObjectIdentifier("1.2.840.10045.3.1.7") // named curve prime256v1 (parameters)
+        der.endSequence() // AlgorithmIdentifier
 
         let publicKeyData = publicKeyRepresentation(publicKey)
         der.writeBitString(publicKeyData)
-        der.endSequence()
+        der.endSequence() // SubjectPublicKeyInfo
 
         der.endSequence()
         return der.data()
@@ -486,11 +629,17 @@ public final class DeviceIdentity: @unchecked Sendable {
     }
 }
 
-private final class DERBuilder {
+final class DERBuilder {
     private var bytes = [UInt8]()
+    private var lengthOffsets = [Int]()
 
     func beginSequence() {
         writeByte(0x30)
+        writePlaceholderLength()
+    }
+
+    func beginSet() {
+        writeByte(0x31)
         writePlaceholderLength()
     }
 
@@ -579,25 +728,26 @@ private final class DERBuilder {
     }
 
     func data() -> Data {
-        updateLastLength()
+        precondition(lengthOffsets.isEmpty)
         return Data(bytes)
     }
 
     // MARK: - Private
 
     private func writePlaceholderLength() {
-        bytes.append(0x00) // placeholder, fixed in updateLastLength
+        lengthOffsets.append(bytes.count)
+        bytes.append(0)
     }
 
     private func updateLastLength() {
-        guard bytes.count > 1 else { return }
-        let contentLength = bytes.count - 2
-        if contentLength < 128 {
-            bytes[bytes.count - 2] = UInt8(contentLength)
+        guard let offset = lengthOffsets.popLast() else { return }
+        let count = bytes.count - offset - 1
+        if count < 128 {
+            bytes[offset] = UInt8(count)
         } else {
-            let lengthBytes = variableLengthInteger(contentLength)
-            bytes[bytes.count - 2] = 0x80 | UInt8(lengthBytes.count)
-            bytes.insert(contentsOf: lengthBytes, at: bytes.count - 1)
+            let lengthBytes = variableLengthInteger(count)
+            bytes[offset] = 0x80 | UInt8(lengthBytes.count)
+            bytes.insert(contentsOf: lengthBytes, at: offset + 1)
         }
     }
 

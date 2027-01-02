@@ -3,12 +3,20 @@ package xyz.flux3tor.loom.networking
 import android.content.Context
 import android.content.SharedPreferences
 import java.util.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Represents the lifecycle of a single out-of-band pairing attempt.
+ * Represents the lifecycle of a single pairing attempt in the new simple pairing flow.
  *
- * A pairing session is short-lived and expires if not confirmed. Cancellation
- * or expiry discards all transient state — no partial trust is ever persisted.
+ * Pairing flow (no numeric code, no SPAKE2):
+ *   1. Android discovers the peer via NSD and the user taps its name.
+ *   2. A TLS connection is established; the peer's certificate fingerprint is observed.
+ *   3. The peer displays a pairing request with this device's name; the user accepts/declines.
+ *   4. On accept, both sides pin the peer's fingerprint in the fail-closed trust store.
+ *
+ * A pairing session is short-lived and expires if not confirmed. Cancellation or
+ * expiry discards all transient state — no partial trust is ever persisted.
  */
 class PairingSession(
     val id: UUID = UUID.randomUUID(),
@@ -19,11 +27,11 @@ class PairingSession(
 
     enum class Status {
         INITIATED,        // session created, awaiting peer contact
-        AWAITING_CONFIRM, // fingerprints exchanged, awaiting OOB user confirmation
+        AWAITING_CONFIRM, // fingerprint observed, awaiting user confirmation
         CONFIRMED,        // user confirmed; peer fingerprint pinned
         CANCELLED,        // user cancelled before confirmation
         EXPIRED,          // session lifetime elapsed without confirmation
-        FAILED,           // fingerprint mismatch or other error
+        FAILED,           // error during pairing
     }
 
     companion object {
@@ -57,7 +65,7 @@ class PairingSession(
     fun observedPeerFingerprint(fingerprint: String) {
         synchronized(lock) {
             if (_status != Status.INITIATED) return
-            _peerFingerprint = fingerprint
+            _peerFingerprint = Fingerprint.normalizeFingerprint(fingerprint)
             _status = Status.AWAITING_CONFIRM
         }
     }
@@ -85,14 +93,10 @@ class PairingSession(
 }
 
 /**
- * Errors raised during pairing. Top-level objects (not nested) so they are
- * proper Throwable instances without the nested-Throwable compilation issue.
+ * Errors raised during pairing.
  */
 object PairingErrorInvalidState :
     Exception("Pairing session is not in a confirmable state")
-
-object PairingErrorInvalidFingerprint :
-    Exception("Invalid peer fingerprint")
 
 object PairingErrorAlreadyPaired : Exception("Device is already paired")
 
@@ -139,18 +143,6 @@ interface PairedNamesStore {
     fun save(names: Map<String, String>)
 }
 
-/**
- * Orchestrates secure out-of-band device pairing.
- *
- * Pairing is the only path that adds a peer to the fail-closed trust store.
- * A pairing session is short-lived and must be explicitly confirmed by the
- * user comparing full SHA-256 fingerprints out of band. Cancellation or
- * expiry discards all transient state; no partial trust is ever persisted.
- *
- * PairingManager depends on injected [TrustStore] and [PairedNamesStore] so it
- * can be unit-tested without an Android [Context]. Use [get(context)] in
- * production to obtain the singleton backed by DeviceIdentity + SharedPreferences.
- */
 class PairingManager internal constructor(
     private val trustStore: TrustStore,
     private val namesStore: PairedNamesStore,
@@ -174,10 +166,14 @@ class PairingManager internal constructor(
     private val sessions = mutableMapOf<UUID, PairingSession>()
     private val pairedNames = mutableMapOf<String, String>() // fingerprint -> name
 
+    private val _devices = MutableStateFlow<List<PairedDevice>>(emptyList())
+    val devices = _devices.asStateFlow()
+
     init {
         for ((k, v) in namesStore.load()) {
-            pairedNames[Fingerprint.normalizeFingerprint(k)] = v
+            runCatching { Fingerprint.normalizeFingerprint(k) }.getOrNull()?.let { pairedNames[it] = v }
         }
+        _devices.value = pairedDevices
     }
 
     // MARK: - Local identity
@@ -212,11 +208,14 @@ class PairingManager internal constructor(
      * Permanently forget / revoke a paired device, removing its trust pin.
      */
     fun forget(fingerprint: String) {
-        val normalized = Fingerprint.normalizeFingerprint(fingerprint)
+        val normalized = runCatching { Fingerprint.normalizeFingerprint(fingerprint) }
+            .getOrNull() ?: return
         synchronized(lock) {
+            if (!trustStore.isTrusted(normalized)) return
             trustStore.removeTrustedPeer(normalized)
             pairedNames.remove(normalized)
             namesStore.save(pairedNames.toMap())
+            _devices.value = pairedDevices
         }
     }
 
@@ -229,6 +228,7 @@ class PairingManager internal constructor(
             if (!trustStore.isTrusted(normalized)) return
             pairedNames[normalized] = newName.trim().ifEmpty { "Unknown device" }
             namesStore.save(pairedNames.toMap())
+            _devices.value = pairedDevices
         }
     }
 
@@ -266,8 +266,6 @@ class PairingManager internal constructor(
                 session.markFailed()
                 throw PairingErrorSessionExpired
             }
-            // Only INITIATED sessions can transition to AWAITING_CONFIRM;
-            // otherwise this is a no-op (e.g. already confirmed/cancelled).
             if (session.status == PairingSession.Status.INITIATED) {
                 session.observedPeerFingerprint(normalized)
             }
@@ -308,6 +306,7 @@ class PairingManager internal constructor(
             trustStore.addTrustedPeer(normalized)
             pairedNames[normalized] = session.peerName
             namesStore.save(pairedNames.toMap())
+            _devices.value = pairedDevices
             session.confirm()
         }
     }

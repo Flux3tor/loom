@@ -11,7 +11,15 @@ internal const val PROTOCOL_VERSION = 1
 internal const val MAX_FRAME_SIZE = 1_048_576
 
 sealed interface ProtocolMessage {
-    data class Hello(val name: String, val capabilities: List<String>) : ProtocolMessage
+    data class Hello(
+        val name: String,
+        val capabilities: List<String>,
+        val pairingToken: String? = null
+    ) : ProtocolMessage
+    object PairingAccepted : ProtocolMessage
+    object PairingDeclined : ProtocolMessage
+    object PairingCommit : ProtocolMessage
+    object PairingReady : ProtocolMessage
     object Ping : ProtocolMessage
     object Pong : ProtocolMessage
     data class Clipboard(
@@ -48,7 +56,9 @@ object ProtocolCodec {
             is ProtocolMessage.Hello -> {
                 payload["name"] = message.name
                 payload["capabilities"] = message.capabilities
+                message.pairingToken?.let { payload["pairingToken"] = it }
             }
+            ProtocolMessage.PairingAccepted, ProtocolMessage.PairingDeclined, ProtocolMessage.PairingCommit, ProtocolMessage.PairingReady -> {}
             is ProtocolMessage.Ping -> {}
             is ProtocolMessage.Pong -> {}
             is ProtocolMessage.Clipboard -> {
@@ -111,8 +121,16 @@ object ProtocolCodec {
                 require(!name.isEmpty()) { "name must not be empty" }
                 val capabilities = requireArray(frame.payload["capabilities"], "capabilities")
                     .map { requireString(it, "capabilities element") }
-                ProtocolMessage.Hello(name, capabilities)
+
+                val pairingToken: String? =
+                    frame.payload["pairingToken"]?.let { requireString(it, "pairingToken") }
+
+                ProtocolMessage.Hello(name, capabilities, pairingToken)
             }
+            "pairing_accepted" -> ProtocolMessage.PairingAccepted
+            "pairing_declined" -> ProtocolMessage.PairingDeclined
+            "pairing_commit" -> ProtocolMessage.PairingCommit
+            "pairing_ready" -> ProtocolMessage.PairingReady
             "ping" -> ProtocolMessage.Ping
             "pong" -> ProtocolMessage.Pong
             "clipboard" -> {
@@ -143,6 +161,10 @@ object ProtocolCodec {
     private fun messageType(message: ProtocolMessage): String {
         return when (message) {
             is ProtocolMessage.Hello -> "hello"
+            ProtocolMessage.PairingAccepted -> "pairing_accepted"
+            ProtocolMessage.PairingDeclined -> "pairing_declined"
+            ProtocolMessage.PairingCommit -> "pairing_commit"
+            ProtocolMessage.PairingReady -> "pairing_ready"
             is ProtocolMessage.Ping -> "ping"
             is ProtocolMessage.Pong -> "pong"
             is ProtocolMessage.Clipboard -> "clipboard"

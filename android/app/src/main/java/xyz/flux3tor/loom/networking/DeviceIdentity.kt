@@ -178,6 +178,34 @@ class DeviceIdentity private constructor(
         }
     }
 
+    /**
+     * Returns an [SSLContext] for pairing handshake initiation. It presents the local
+     * identity and accepts any peer certificate, capturing the peer's fingerprint via
+     * [onPeerFingerprint]. This is used when the peer's fingerprint is not known in
+     * advance (QR-code pairing: the token authorizes the connection, not the fingerprint).
+     * After the handshake completes and the token is verified by the peer, the captured
+     * fingerprint is pinned via [addTrustedPeer].
+     */
+    fun makePairingInitiatorSSLContext(onPeerFingerprint: (String) -> Unit): SSLContext {
+        if (keyStore.getCertificate(keyAlias) == null) {
+            throw IllegalStateException("Device identity not found; call ensureIdentity()")
+        }
+
+        val keyManagerFactory = KeyManagerFactory.getInstance(
+            KeyManagerFactory.getDefaultAlgorithm()
+        ).apply {
+            init(keyStore, null)
+        }
+
+        return SSLContext.getInstance("TLS").apply {
+            init(
+                keyManagerFactory.keyManagers,
+                arrayOf<TrustManager>(acceptAnyPeerTrustManager(onPeerFingerprint)),
+                null
+            )
+        }
+    }
+
     // MARK: - Private
 
     private fun ensureIdentityLocked() {
@@ -310,6 +338,46 @@ class DeviceIdentity private constructor(
                     )
                 }
                 Log.d(tag, "Pairing peer fingerprint matched expected value")
+            }
+        }
+
+    /**
+     * Trust manager that accepts any peer certificate and reports its fingerprint via
+     * [onPeerFingerprint]. Used only during QR-code pairing initiation where the
+     * pairing token (not the fingerprint) authorizes the connection.
+     */
+    private fun acceptAnyPeerTrustManager(onPeerFingerprint: (String) -> Unit): X509TrustManager =
+        object : X509TrustManager {
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+
+            override fun checkClientTrusted(
+                chain: Array<out X509Certificate>?,
+                authType: String?
+            ) {
+                reportPeer(chain, onPeerFingerprint)
+            }
+
+            override fun checkServerTrusted(
+                chain: Array<out X509Certificate>?,
+                authType: String?
+            ) {
+                reportPeer(chain, onPeerFingerprint)
+            }
+
+            private fun reportPeer(
+                chain: Array<out X509Certificate>?,
+                onPeerFingerprint: (String) -> Unit
+            ) {
+                val certificate = chain?.firstOrNull()
+                    ?: throw CertificateException("Peer certificate missing")
+                certificate.checkValidity()
+
+                val actual = MessageDigest.getInstance("SHA-256")
+                    .digest(certificate.encoded)
+                    .joinToString("") { "%02x".format(it) }
+
+                onPeerFingerprint(actual)
+                Log.d(tag, "Accepted pairing peer certificate with fingerprint: $actual")
             }
         }
 }

@@ -22,7 +22,7 @@ Sent immediately after TLS establishment by each side.
   "type": "hello",
   "payload": {
     "name": "MacBook Neo",
-    "capabilities": ["clip", "notify"]
+    "capabilities": ["clipboard", "notification", "approval-v2"]
   }
 }
 ```
@@ -31,7 +31,24 @@ Fields:
 - `name` (string, required, non-empty): human-readable device name.
 - `capabilities` (array of strings, required): supported feature tags.
 
-Unknown `capabilities` entries are ignored.
+Unknown `capabilities` entries are ignored. Both peers must advertise
+`approval-v2` for the connection lifecycle. A manual pairing request adds
+`pairing-request` to the Android hello.
+
+## pairing control
+
+Each pairing control frame has an empty payload.
+
+```json
+{ "version": 1, "type": "pairing_accepted", "payload": {} }
+{ "version": 1, "type": "pairing_declined", "payload": {} }
+{ "version": 1, "type": "pairing_commit", "payload": {} }
+{ "version": 1, "type": "pairing_ready", "payload": {} }
+```
+
+The sequence is Mac acceptance, Android commit, Mac ready. Decline closes
+the connection. Clipboard and notification messages are not accepted before
+the peer is approved and pinned. See [pairing.md](pairing.md).
 
 ## ping / pong — heartbeat
 
@@ -61,8 +78,7 @@ Fields:
 - `text` (string, required): clipboard text content.
 - `timestamp` (integer, required): epoch milliseconds when the content was copied.
 
-Receivers deduplicate by `(id, text, timestamp)` and never echo back content they
-originated, preventing sync loops.
+Receivers compare clipboard text and suppress echoes of received content.
 
 ## notification — Android notification mirroring
 
@@ -120,5 +136,4 @@ The connection is closed after sending an error.
 
 ## Unknown types
 
-Message types not recognized by the receiver are skipped safely. The connection
-remains open.
+Unrecognized message types are not acted upon. A peer may close the connection.

@@ -8,6 +8,10 @@ struct LoomFrame: Codable, Sendable, Equatable {
 
 public enum LoomMessage: Sendable, Equatable {
     case hello(name: String, capabilities: [String])
+    case pairingAccepted
+    case pairingDeclined
+    case pairingCommit
+    case pairingReady
     case ping
     case pong
     case clipboard(id: String, text: String, timestamp: Int64)
@@ -19,6 +23,10 @@ public enum LoomMessage: Sendable, Equatable {
     var type: String {
         switch self {
         case .hello: return "hello"
+        case .pairingAccepted: return "pairing_accepted"
+        case .pairingDeclined: return "pairing_declined"
+        case .pairingCommit: return "pairing_commit"
+        case .pairingReady: return "pairing_ready"
         case .ping: return "ping"
         case .pong: return "pong"
         case .clipboard: return "clipboard"
@@ -34,7 +42,7 @@ public enum LoomMessage: Sendable, Equatable {
                 "name": .string(name),
                 "capabilities": .array(capabilities.map(JSONValue.string))
             ]
-        case .ping:
+        case .pairingAccepted, .pairingDeclined, .pairingCommit, .pairingReady, .ping:
             return [:]
         case .pong:
             return [:]
@@ -83,6 +91,10 @@ public enum LoomMessage: Sendable, Equatable {
 
             return .hello(name: name, capabilities: strings)
 
+        case "pairing_accepted": return .pairingAccepted
+        case "pairing_declined": return .pairingDeclined
+        case "pairing_commit": return .pairingCommit
+        case "pairing_ready": return .pairingReady
         case "ping":
             return .ping
         case "pong":

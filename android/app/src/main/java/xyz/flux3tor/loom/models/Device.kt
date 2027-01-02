@@ -7,7 +7,8 @@ data class Device(
     val serviceType: String,
     val addresses: List<String> = emptyList(),
     val port: Int = 0,
-    val network: Network? = null
+    val network: Network? = null,
+    val peerFingerprint: String? = null
 ) {
     val isResolved: Boolean
         get() = addresses.isNotEmpty() && port in 1..65535

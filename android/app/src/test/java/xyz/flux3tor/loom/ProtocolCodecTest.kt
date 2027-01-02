@@ -25,6 +25,27 @@ class ProtocolCodecTest {
     }
 
     @Test
+    fun approvalFramesRoundTrip() {
+        val messages = listOf(
+            ProtocolMessage.PairingAccepted,
+            ProtocolMessage.PairingDeclined,
+            ProtocolMessage.PairingCommit,
+            ProtocolMessage.PairingReady
+        )
+        for (message in messages) {
+            val encoded = ProtocolCodec.encode(message)
+            assertEquals(message, ProtocolCodec.read(java.io.ByteArrayInputStream(encoded)))
+        }
+    }
+
+    @Test
+    fun acceptsMacApprovalWireFrame() {
+        val body = """{"version":1,"type":"pairing_accepted","payload":{}}""".toByteArray()
+        assertEquals(ProtocolMessage.PairingAccepted,
+            ProtocolCodec.read(java.io.ByteArrayInputStream(intToBigEndian(body.size) + body)))
+    }
+
+    @Test
     fun pingAndPongRoundTrip() {
         val encoded = ProtocolCodec.encode(ping) + ProtocolCodec.encode(pong)
         val input = java.io.ByteArrayInputStream(encoded)

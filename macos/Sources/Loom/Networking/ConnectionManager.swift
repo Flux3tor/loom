@@ -1,341 +1,311 @@
 import Foundation
 import Network
+import Security
+import CryptoKit
 import os
 
-/// Abstraction over sending a single protocol message to a peer. Implemented by
-/// `ConnectionManager` in production and by fakes in tests.
 public protocol ClipboardSending {
     func send(to device: Device, message: LoomMessage) async -> Bool
 }
 
+private let logger = Logger(subsystem: "xyz.flux3tor.loom", category: "connection")
+
 public final class ConnectionManager: Sendable, ClipboardSending {
+    private enum Phase {
+        case hello, approval, commit, ready, rejecting, closed
+    }
 
-    private let queue = DispatchQueue(
-        label: "xyz.flux3tor.loom.connection"
-    )
+    private final class Peer: @unchecked Sendable {
+        let connection: NWConnection
+        let decoder = LoomFrameDecoder()
+        var fingerprint: String?
+        var device: Device?
+        var phase: Phase = .hello
+        var mayPin = false
+        var lastMessage = DispatchTime.now()
 
-    /// Local device name advertised in `hello` frames.
+        init(_ connection: NWConnection) {
+            self.connection = connection
+        }
+    }
+
+    private let queue = DispatchQueue(label: "xyz.flux3tor.loom.connection")
     private let localName = Host.current().localizedName ?? "Mac"
-
-    /// Capabilities this device advertises during pairing/hello.
-    private let capabilities = ["clipboard", "notification"]
-
-    /// Timeout for connection attempts (seconds).
-    private let connectTimeout: TimeInterval = 5
+    private let active = OSAllocatedUnfairLock<Peer?>(initialState: nil)
+    private let prompting = OSAllocatedUnfairLock(initialState: false)
+    private let clipboard = OSAllocatedUnfairLock<(@Sendable (String) -> Void)?>(initialState: nil)
+    private let notification = OSAllocatedUnfairLock<(@Sendable (LoomMessage) -> Void)?>(initialState: nil)
+    private let established = OSAllocatedUnfairLock<(@Sendable (Device) -> Void)?>(initialState: nil)
+    private let lost = OSAllocatedUnfairLock<(@Sendable (String) -> Void)?>(initialState: nil)
+    private let approval = OSAllocatedUnfairLock<(@Sendable (String, String) async -> Bool)?>(initialState: nil)
 
     public init() {}
 
-    /// Callback for incoming clipboard messages from peers.
-    ///
-    /// Set once during setup (before any connections are active). Access is
-    /// serialized through `clipboardReceivedLock` so the `Sendable` conformance
-    /// is sound without `unsafe` annotations.
-    private let clipboardReceivedLock = OSAllocatedUnfairLock<(@Sendable (String) -> Void)?>(
-        initialState: nil
-    )
-
     public var onClipboardReceived: (@Sendable (String) -> Void)? {
-        get { clipboardReceivedLock.withLock { $0 } }
-        set { clipboardReceivedLock.withLock { $0 = newValue } }
+        get { clipboard.withLock { $0 } }
+        set { clipboard.withLock { $0 = newValue } }
     }
-
-    /// Callback for incoming notification messages from peers.
-    ///
-    /// Set once during setup. Access is serialized through `notificationReceivedLock`
-    /// so the `Sendable` conformance is sound without `unsafe` annotations.
-    private let notificationReceivedLock = OSAllocatedUnfairLock<(@Sendable (LoomMessage) -> Void)?>(
-        initialState: nil
-    )
 
     public var onNotificationReceived: (@Sendable (LoomMessage) -> Void)? {
-        get { notificationReceivedLock.withLock { $0 } }
-        set { notificationReceivedLock.withLock { $0 = newValue } }
+        get { notification.withLock { $0 } }
+        set { notification.withLock { $0 = newValue } }
     }
 
-    /// Sends a single protocol message to a peer over a fresh mutual-TLS connection.
-    /// Used for clipboard, notification, and other one-way data messages after pairing.
-    ///
-    /// - Parameters:
-    ///   - device: The resolved peer device (addresses + port).
-    ///   - message: The message to send.
-    /// - Returns: `true` if the message was sent successfully.
-    public func send(to device: Device, message: LoomMessage) async -> Bool {
-        guard device.isResolved else {
-            print("[loom] Cannot send to unresolved device: \(device.name)")
-            return false
+    public var onConnectionEstablished: (@Sendable (Device) -> Void)? {
+        get { established.withLock { $0 } }
+        set { established.withLock { $0 = newValue } }
+    }
+
+    public var onConnectionLost: (@Sendable (String) -> Void)? {
+        get { lost.withLock { $0 } }
+        set { lost.withLock { $0 = newValue } }
+    }
+
+    public var onPairingHello: (@Sendable (String, String) async -> Bool)? {
+        get { approval.withLock { $0 } }
+        set { approval.withLock { $0 = newValue } }
+    }
+
+    private func peerFingerprint(_ connection: NWConnection) -> String? {
+        guard let metadata = connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata else {
+            return nil
         }
-
-        let params: NWParameters
-        do {
-            params = try DeviceIdentity.shared.makeTLSParameters()
-        } catch {
-            print("[loom] Failed to create TLS parameters: \(error)")
-            return false
-        }
-
-        return await withCheckedContinuation { continuation in
-            let completed = OSAllocatedUnfairLock(initialState: false)
-
-            let connection = NWConnection(
-                host: NWEndpoint.Host(device.addresses.first ?? ""),
-                port: NWEndpoint.Port(rawValue: device.port)!,
-                using: params
-            )
-
-            connection.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    if !completed.withLock({ $0 }) {
-                        completed.withLock { $0 = true }
-                        do {
-                            let frame = try LoomFrameEncoder.encode(message)
-                            connection.send(
-                                content: frame,
-                                completion: .contentProcessed { error in
-                                    connection.cancel()
-                                    continuation.resume(returning: error == nil)
-                                }
-                            )
-                        } catch {
-                            connection.cancel()
-                            continuation.resume(returning: false)
-                        }
-                    }
-
-                case .failed(let error):
-                    if !completed.withLock({ $0 }) {
-                        completed.withLock { $0 = true }
-                        print("[loom] Send connection failed: \(error)")
-                        continuation.resume(returning: false)
-                    }
-
-                case .cancelled:
-                    if !completed.withLock({ $0 }) {
-                        completed.withLock { $0 = true }
-                        continuation.resume(returning: false)
-                    }
-
-                default:
-                    break
-                }
-            }
-
-            connection.start(queue: queue)
-
-            // Timeout
-            queue.asyncAfter(deadline: .now() + connectTimeout) {
-                if !completed.withLock({ $0 }) {
-                    completed.withLock { $0 = true }
-                    connection.cancel()
-                    continuation.resume(returning: false)
+        let result = OSAllocatedUnfairLock<String?>(initialState: nil)
+        let found = sec_protocol_metadata_access_peer_certificate_chain(metadata.securityProtocolMetadata) { certificate in
+            result.withLock {
+                if $0 == nil {
+                    let ref = sec_certificate_copy_ref(certificate).takeRetainedValue()
+                    let der = SecCertificateCopyData(ref) as Data
+                    $0 = SHA256.hash(data: der).map { String(format: "%02x", $0) }.joined()
                 }
             }
         }
+        return found ? result.withLock { $0 } : nil
     }
 
     func accept(_ connection: NWConnection) {
-        connection.stateUpdateHandler = { state in
+        let peer = Peer(connection)
+        connection.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
             switch state {
             case .ready:
-                print("[loom] Client connected")
-
-            case .failed(let error):
-                print("[loom] Connection failed: \(error)")
-                connection.cancel()
-
-            case .cancelled:
-                print("[loom] Client disconnected")
-
+                guard peer.phase == .hello, let fingerprint = self.peerFingerprint(connection) else {
+                    self.close(peer)
+                    return
+                }
+                peer.fingerprint = fingerprint
+                self.send(.hello(name: self.localName, capabilities: ["clipboard", "notification", "approval-v2"]), to: peer)
+                self.pump(peer)
+            case .failed, .cancelled:
+                self.close(peer)
             default:
                 break
             }
         }
-
         connection.start(queue: queue)
-
-        let decoder = LoomFrameDecoder()
-        pump(connection: connection, decoder: decoder)
-    }
-
-    /// Initiates an outgoing pairing connection to a discovered peer.
-    ///
-    /// Establishes a mutual-TLS connection whose trust manager accepts only the
-    /// single `expectedPeerFingerprint` — narrow, non-permissive trust for the
-    /// pairing handshake. Performs a `hello` exchange so both sides complete
-    /// capability negotiation.
-    ///
-    /// - Parameters:
-    ///   - host: The peer's hostname or IP address.
-    ///   - port: The peer's port.
-    ///   - expectedPeerFingerprint: The peer's expected certificate fingerprint.
-    /// - Returns: `true` if the pairing handshake completed successfully.
-    public func pair(
-        host: String,
-        port: UInt16,
-        expectedPeerFingerprint: String
-    ) async -> Bool {
-        let params: NWParameters
-        do {
-            params = try DeviceIdentity.shared.makePairingTLSParameters(
-                expectedFingerprint: expectedPeerFingerprint
-            )
-        } catch {
-            print("[loom] Failed to create pairing TLS parameters: \(error)")
-            return false
-        }
-
-        let connection = NWConnection(
-            host: NWEndpoint.Host(host),
-            port: NWEndpoint.Port(rawValue: port)!,
-            using: params
-        )
-
-        return await withCheckedContinuation { continuation in
-            let completed = OSAllocatedUnfairLock(initialState: false)
-
-            connection.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    if !completed.withLock({ $0 }) {
-                        completed.withLock { $0 = true }
-                        self.sendHello(on: connection) { success in
-                            continuation.resume(returning: success)
-                        }
-                    }
-
-                case .failed(let error):
-                    if !completed.withLock({ $0 }) {
-                        completed.withLock { $0 = true }
-                        print("[loom] Pairing connection failed: \(error)")
-                        continuation.resume(returning: false)
-                    }
-
-                case .cancelled:
-                    if !completed.withLock({ $0 }) {
-                        completed.withLock { $0 = true }
-                        continuation.resume(returning: false)
-                    }
-
-                default:
-                    break
-                }
-            }
-
-            connection.start(queue: queue)
-
-            // Timeout
-            queue.asyncAfter(deadline: .now() + connectTimeout) {
-                if !completed.withLock({ $0 }) {
-                    completed.withLock { $0 = true }
-                    connection.cancel()
-                    continuation.resume(returning: false)
-                }
-            }
+        queue.asyncAfter(deadline: .now() + 100) { [weak self] in
+            guard peer.phase != .ready else { return }
+            self?.close(peer)
         }
     }
 
-    private func sendHello(
-        on connection: NWConnection,
-        completion: @escaping @Sendable (Bool) -> Void
-    ) {
-        do {
-            let frame = try LoomFrameEncoder.encode(
-                LoomMessage.hello(name: localName, capabilities: capabilities)
-            )
-            connection.send(
-                content: frame,
-                completion: .contentProcessed { error in
-                    if let error {
-                        print("[loom] Send hello error: \(error)")
-                        completion(false)
-                    } else {
-                        completion(true)
-                    }
-                }
-            )
-        } catch {
-            print("[loom] Encode hello error: \(error)")
-            completion(false)
-        }
-    }
-
-    private func pump(connection: NWConnection, decoder: LoomFrameDecoder) {
-        connection.receive(
-            minimumIncompleteLength: 1,
-            maximumLength: 65536
-        ) { [weak self] data, _, isComplete, error in
-            guard let self else { return }
-
-            if let error {
-                print("[loom] Receive error: \(error)")
-                connection.cancel()
-                return
-            }
-
+    private func pump(_ peer: Peer) {
+        peer.connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, complete, error in
+            guard let self, peer.phase != .closed else { return }
             if let data, !data.isEmpty {
                 do {
-                    try decoder.receive(data) { [weak self] message in
-                        self?.handle(message, on: connection)
+                    try peer.decoder.receive(data) { message in
+                        self.handle(message, peer: peer)
                     }
                 } catch {
-                    print("[loom] Decode error: \(error)")
-                    connection.cancel()
+                    self.close(peer)
                     return
                 }
             }
+            if error != nil || complete {
+                self.close(peer)
+            } else if peer.phase != .closed {
+                self.pump(peer)
+            }
+        }
+    }
 
-            if isComplete {
-                connection.cancel()
+    private func handle(_ message: LoomMessage, peer: Peer) {
+        guard let fingerprint = peer.fingerprint else { close(peer); return }
+        peer.lastMessage = .now()
+        switch peer.phase {
+        case .hello:
+            guard case let .hello(name, capabilities) = message, capabilities.contains("approval-v2") else {
+                close(peer)
                 return
             }
-
-            self.pump(connection: connection, decoder: decoder)
-        }
-    }
-
-    private func handle(_ message: LoomMessage, on connection: NWConnection) {
-        print("[loom] Received \(message.type)")
-
-        switch message {
-        case .hello:
-            // Echo our own hello so both sides complete capability negotiation.
-            send(.hello(name: localName, capabilities: capabilities), to: connection)
-
-        case .ping:
-            send(.pong, to: connection)
-
-        case .pong:
-            break
-
-        case let .clipboard(_, text, _):
-            // Inbound clipboard content from a paired peer — route to the UI layer.
-            onClipboardReceived?(text)
-
-        case let .notification(id, app, title, body, timestamp):
-            // Inbound notification from a paired peer — route to the UI layer for display.
-            onNotificationReceived?(.notification(id: id, app: app, title: title, body: body, timestamp: timestamp))
-
-        case let .notificationRemoved(id):
-            // Inbound dismissal from a paired peer — route to the UI layer.
-            onNotificationReceived?(.notificationRemoved(id: id))
-        }
-    }
-
-    private func send(_ message: LoomMessage, to connection: NWConnection) {
-        do {
-            let frame = try LoomFrameEncoder.encode(message)
-            connection.send(
-                content: frame,
-                completion: .contentProcessed { error in
-                    if let error {
-                        print("[loom] Send error: \(error)")
-                    } else {
-                        print("[loom] Sent \(message.type)")
+            let trusted = PairingManager.shared.isPaired(fingerprint)
+            if active.withLock({ $0?.fingerprint != nil && $0?.fingerprint != fingerprint }) {
+                reject(peer)
+                return
+            }
+            peer.device = Device(name: name, addresses: [], port: 0, peerFingerprint: fingerprint)
+            if trusted {
+                peer.phase = .commit
+                send(.pairingAccepted, to: peer)
+            } else if capabilities.contains("pairing-request") && prompting.withLock({ busy in
+                if busy { return false }
+                busy = true
+                return true
+            }) {
+                peer.phase = .approval
+                Task {
+                    let accepted = await self.onPairingHello?(name, fingerprint) ?? false
+                    self.queue.async {
+                        self.prompting.withLock { $0 = false }
+                        guard peer.phase == .approval else { return }
+                        if accepted {
+                            peer.mayPin = true
+                            peer.phase = .commit
+                            self.send(.pairingAccepted, to: peer)
+                        } else {
+                            self.reject(peer)
+                        }
                     }
                 }
-            )
-        } catch {
-            print("[loom] Encode error: \(error)")
+            } else {
+                reject(peer)
+            }
+
+        case .approval:
+            close(peer)
+
+        case .commit:
+            guard message == .pairingCommit, let device = peer.device else { close(peer); return }
+            guard !active.withLock({ $0?.fingerprint != nil && $0?.fingerprint != fingerprint }) else { reject(peer); return }
+            if !PairingManager.shared.isPaired(fingerprint) {
+                guard peer.mayPin else { reject(peer); return }
+                do {
+                    let session = PairingManager.shared.beginPairing(peerName: device.name, peerAddress: nil)
+                    try PairingManager.shared.observePeerFingerprint(sessionId: session.id, fingerprint: fingerprint)
+                    try PairingManager.shared.confirm(sessionId: session.id, peerFingerprint: fingerprint)
+                } catch {
+                    reject(peer)
+                    return
+                }
+            }
+            guard PairingManager.shared.isPaired(fingerprint) else { close(peer); return }
+            let previous = active.withLock { current in
+                let previous = current
+                current = peer
+                return previous
+            }
+            if let previous, previous !== peer { close(previous) }
+            peer.phase = .ready
+            send(.pairingReady, to: peer)
+            onConnectionEstablished?(device)
+            logger.info("Authenticated connection established")
+            checkIdle(peer)
+
+        case .ready:
+            guard active.withLock({ $0 === peer }), PairingManager.shared.isPaired(fingerprint) else {
+                close(peer)
+                return
+            }
+            switch message {
+            case .ping: send(.pong, to: peer)
+            case .pong: break
+            case let .clipboard(_, text, _): onClipboardReceived?(text)
+            case .notification, .notificationRemoved: onNotificationReceived?(message)
+            default: close(peer)
+            }
+
+        case .rejecting, .closed:
+            break
         }
+    }
+
+    private func checkIdle(_ peer: Peer) {
+        queue.asyncAfter(deadline: .now() + 15) { [weak self] in
+            guard let self, peer.phase == .ready else { return }
+            let age = DispatchTime.now().uptimeNanoseconds - peer.lastMessage.uptimeNanoseconds
+            if age > 45_000_000_000 {
+                self.close(peer)
+            } else {
+                self.checkIdle(peer)
+            }
+        }
+    }
+
+    private func reject(_ peer: Peer) {
+        peer.phase = .rejecting
+        if let frame = try? LoomFrameEncoder.encode(.pairingDeclined) {
+            peer.connection.send(content: frame, completion: .contentProcessed { [weak self] _ in
+                self?.close(peer)
+            })
+        } else {
+            close(peer)
+        }
+    }
+
+    private func close(_ peer: Peer) {
+        guard peer.phase != .closed else { return }
+        peer.phase = .closed
+        peer.connection.stateUpdateHandler = nil
+        peer.connection.cancel()
+        let removed = active.withLock { current -> Bool in
+            guard current === peer else { return false }
+            current = nil
+            return true
+        }
+        if removed, let fingerprint = peer.fingerprint {
+            onConnectionLost?(fingerprint)
+            logger.info("Connection closed")
+        }
+    }
+
+    public func disconnect(fingerprint: String) {
+        queue.async {
+            if let peer = self.active.withLock({ $0 }), peer.fingerprint == fingerprint {
+                self.close(peer)
+            }
+        }
+    }
+
+    public func send(to device: Device, message: LoomMessage) async -> Bool {
+        guard let fingerprint = device.peerFingerprint else { return false }
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                guard let peer = self.active.withLock({ $0 }),
+                      peer.phase == .ready,
+                      peer.fingerprint == fingerprint,
+                      PairingManager.shared.isPaired(fingerprint),
+                      let frame = try? LoomFrameEncoder.encode(message) else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                let completed = OSAllocatedUnfairLock(initialState: false)
+                let finish: @Sendable (Bool) -> Void = { success in
+                    let first = completed.withLock { value in
+                        if value { return false }
+                        value = true
+                        return true
+                    }
+                    if first { continuation.resume(returning: success) }
+                }
+                peer.connection.send(content: frame, completion: .contentProcessed { error in
+                    if error != nil { self.close(peer) }
+                    finish(error == nil)
+                })
+                self.queue.asyncAfter(deadline: .now() + 10) {
+                    if !completed.withLock({ $0 }) {
+                        self.close(peer)
+                        finish(false)
+                    }
+                }
+            }
+        }
+    }
+
+    private func send(_ message: LoomMessage, to peer: Peer) {
+        guard let frame = try? LoomFrameEncoder.encode(message) else { close(peer); return }
+        peer.connection.send(content: frame, completion: .contentProcessed { [weak self] error in
+            if error != nil { self?.close(peer) }
+        })
     }
 }

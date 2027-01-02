@@ -1,11 +1,5 @@
 import Foundation
 
-/// Orchestrates secure out-of-band device pairing.
-///
-/// Pairing is the only path that adds a peer to the fail-closed trust store.
-/// A pairing session is short-lived and must be explicitly confirmed by the
-/// user comparing full SHA-256 fingerprints out of band. Cancellation or
-/// expiry discards all transient state; no partial trust is ever persisted.
 public final class PairingManager: @unchecked Sendable {
 
     public static let shared = PairingManager()
@@ -44,9 +38,9 @@ public final class PairingManager: @unchecked Sendable {
         }
     }
 
-    func isPaired(_ fingerprint: String) -> Bool {
-        (try? DeviceIdentity.normalizeFingerprint(fingerprint))
-            .map { DeviceIdentity.shared.isTrusted($0) } ?? false
+    public func isPaired(_ fingerprint: String) -> Bool {
+        let normalized = (try? DeviceIdentity.normalizeFingerprint(fingerprint)) ?? fingerprint
+        return DeviceIdentity.shared.isTrusted(normalized)
     }
 
     func name(for fingerprint: String) -> String {
@@ -56,9 +50,22 @@ public final class PairingManager: @unchecked Sendable {
     /// Permanently forget / revoke a paired device, removing its trust pin.
     public func forget(_ fingerprint: String) throws {
         let normalized = try DeviceIdentity.normalizeFingerprint(fingerprint)
-        try queue.sync(flags: .barrier) {
-            try DeviceIdentity.shared.removeTrustedPeer(normalized)
+
+        // Remove trust outside the pairing queue lock to avoid nesting queue
+        // locks (PairingManager queue → DeviceIdentity queue).
+        try DeviceIdentity.shared.removeTrustedPeer(normalized)
+
+        queue.sync(flags: .barrier) {
             pairedNames.removeValue(forKey: normalized)
+            persistPairedNames()
+        }
+    }
+
+    public func rename(_ fingerprint: String, name: String) throws {
+        let normalized = try DeviceIdentity.normalizeFingerprint(fingerprint)
+        guard isPaired(normalized) else { return }
+        queue.sync(flags: .barrier) {
+            pairedNames[normalized] = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Unknown device" : name
             persistPairedNames()
         }
     }
@@ -105,7 +112,8 @@ public final class PairingManager: @unchecked Sendable {
     public func confirm(sessionId: UUID, peerFingerprint: String) throws {
         let normalized = try DeviceIdentity.normalizeFingerprint(peerFingerprint)
 
-        try queue.sync(flags: .barrier) {
+        // Validate session state under the pairing queue lock.
+        let confirmedSession: PairingSession = try queue.sync(flags: .barrier) {
             guard let session = sessions[sessionId] else {
                 throw PairingError.sessionNotFound
             }
@@ -129,10 +137,18 @@ public final class PairingManager: @unchecked Sendable {
                 throw PairingError.alreadyPaired
             }
 
-            try DeviceIdentity.shared.addTrustedPeer(normalized)
-            pairedNames[normalized] = session.peerName
-            persistPairedNames()
             try session.confirm()
+            return session
+        }
+
+        // Pin trust outside the pairing queue lock to avoid nesting queue locks
+        // (PairingManager queue → DeviceIdentity queue), which can deadlock
+        // under parallel test execution.
+        try DeviceIdentity.shared.addTrustedPeer(normalized)
+
+        queue.sync(flags: .barrier) {
+            self.pairedNames[normalized] = confirmedSession.peerName
+            self.persistPairedNames()
         }
     }
 

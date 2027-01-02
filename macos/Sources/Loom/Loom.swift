@@ -5,623 +5,793 @@ import UserNotifications
 import loom
 
 @main
+@MainActor
 struct loom: App {
+    @StateObject private var model = LoomViewModel()
+
     var body: some Scene {
         MenuBarExtra("loom", systemImage: "link") {
-            loomMenuView()
+            LoomMenuView(model: model)
         }
         .menuBarExtraStyle(.window)
     }
 }
 
 @MainActor
-final class loomViewModel: ObservableObject {
+final class LoomViewModel: ObservableObject {
     @Published var showPairing = false
+    @Published var showClipboardHistory = false
+    @Published var historyEnabled = ClipboardHistoryManager.shared.isEnabled
+    @Published var historyItems = ClipboardHistoryManager.shared.items
+
+    func refreshClipboardHistory() {
+        historyEnabled = ClipboardHistoryManager.shared.isEnabled
+        historyItems = ClipboardHistoryManager.shared.items
+    }
+    @Published var showSettings = false
+    @Published var pairedDeviceName: String?
+    @Published var connectedDeviceName: String?
+    @Published var connectionStatus = "Disconnected"
+    @Published var pairedDevices: [PairedDevice] = []
+    @Published var clipboardEnabled = true {
+        didSet {
+            defaults.set(clipboardEnabled, forKey: "clipboardEnabled")
+            clipboardSync.setEnabled(clipboardEnabled)
+        }
+    }
+    @Published private(set) var notificationEnabled = false
+    @Published private(set) var notificationPermissionMessage = ""
+    @Published private(set) var connectedFingerprint: String?
+    private var approvalID: UUID?
+
     let connectionManager = ConnectionManager()
     let clipboardSync: ClipboardSyncManager
+    let discovery: DiscoveryService
+    private let defaults = UserDefaults.standard
 
     init() {
-        self.clipboardSync = ClipboardSyncManager(sender: connectionManager)
+        self.clipboardSync = ClipboardSyncManager(sender: connectionManager, recordHistory: { ClipboardHistoryManager.shared.add($0) })
+        self.discovery = DiscoveryService(connectionManager: connectionManager)
+        defaults.register(defaults: ["clipboardEnabled": true, "notificationEnabled": false])
+        clipboardEnabled = defaults.bool(forKey: "clipboardEnabled")
+        clipboardSync.setEnabled(clipboardEnabled)
+        connectionManager.onConnectionEstablished = { [weak self] device in
+            Task { @MainActor in
+                guard let self else { return }
+                self.connectedFingerprint = device.peerFingerprint
+                self.connectedDeviceName = device.name
+                self.clipboardSync.setConnectedDevice(device)
+                self.refreshPairedDevices()
+                self.connectionStatus = "Connected to \(device.name)"
+            }
+        }
+
+        connectionManager.onConnectionLost = { [weak self] fingerprint in
+            Task { @MainActor in
+                guard let self, self.connectedFingerprint == fingerprint else { return }
+                self.connectedFingerprint = nil
+                self.connectedDeviceName = nil
+                self.clipboardSync.setConnectedDevice(nil)
+                self.connectionStatus = "Disconnected"
+            }
+        }
+
+        connectionManager.onPairingHello = { [weak self] name, _ in
+            guard let self else { return false }
+            return await self.askForApproval(name: name)
+        }
+
+        connectionManager.onClipboardReceived = { [weak self] text in
+            Task { @MainActor in
+                self?.clipboardSync.onIncomingClipboard(text: text)
+            }
+        }
+
+        connectionManager.onNotificationReceived = { [weak self] message in
+            Task { @MainActor in
+                self?.receiveNotification(message)
+            }
+        }
+
+        discovery.start()
+        clipboardSync.start()
+        refreshPairedDevices()
+        if defaults.bool(forKey: "notificationEnabled") {
+            setNotificationEnabled(true)
+        }
     }
-}
 
-/// Posts and removes local macOS notifications for mirrored peer notifications.
-@MainActor
-final class LoomNotificationCenter {
-    static let shared = LoomNotificationCenter()
-    private let center = UNUserNotificationCenter.current()
-    private var authorized = false
+    private func askForApproval(name: String) -> Bool {
+        guard approvalID == nil else { return false }
+        let id = UUID()
+        approvalID = id
+        showPairing = false
+        let alert = NSAlert()
+        alert.messageText = "Pair with \(name)?"
+        alert.informativeText = "This device will be able to sync clipboard text and notifications with your Mac. Only accept devices you recognize."
+        alert.addButton(withTitle: "Decline")
+        alert.addButton(withTitle: "Accept")
+        alert.window.appearance = NSAppearance(named: .darkAqua)
+        NSApp.activate(ignoringOtherApps: true)
+        let timer = Timer(timeInterval: 85, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                if self?.approvalID == id { NSApp.abortModal() }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .modalPanel)
+        let response = alert.runModal()
+        timer.invalidate()
+        approvalID = nil
+        return response == .alertSecondButtonReturn
+    }
 
-    private init() {}
+    func setNotificationEnabled(_ enabled: Bool) {
+        guard enabled else {
+            notificationEnabled = false
+            defaults.set(false, forKey: "notificationEnabled")
+            return
+        }
+        guard Bundle.main.bundleIdentifier != nil else {
+            notificationPermissionMessage = "Run the bundled loom.app to enable macOS notifications."
+            return
+        }
+        Task { @MainActor in
+            let allowed = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) ?? false
+            notificationEnabled = allowed
+            defaults.set(allowed, forKey: "notificationEnabled")
+            notificationPermissionMessage = allowed ? "" : "Allow loom in System Settings → Notifications."
+        }
+    }
 
-    /// Display a mirrored notification, or dismiss one, on the local Mac.
-    func deliver(_ message: LoomMessage) async {
+    private func receiveNotification(_ message: LoomMessage) {
+        guard notificationEnabled, Bundle.main.bundleIdentifier != nil else { return }
+        let center = UNUserNotificationCenter.current()
         switch message {
-        case .notification(let id, let app, let title, let body, _):
-            await ensureAuthorized()
+        case let .notification(id, app, title, body, _):
             let content = UNMutableNotificationContent()
             content.title = app
             content.subtitle = title
-            content.body = body.isEmpty ? title : body
-            content.sound = .default
-            let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
-            try? await center.add(request)
-        case .notificationRemoved(let id):
+            content.body = body
+            center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { _ in }
+        case let .notificationRemoved(id):
             center.removeDeliveredNotifications(withIdentifiers: [id])
+            center.removePendingNotificationRequests(withIdentifiers: [id])
         default:
             break
         }
     }
 
-    private func ensureAuthorized() async {
-        guard !authorized else { return }
-        let settings = await center.notificationSettings()
-        guard settings.authorizationStatus == .notDetermined else {
-            authorized = true
-            return
-        }
+    func renameDevice(_ fingerprint: String, name: String) {
         do {
-            authorized = try await center.requestAuthorization(options: [.alert, .sound])
-        } catch {
-            authorized = false
-        }
+            try PairingManager.shared.rename(fingerprint, name: name)
+            refreshPairedDevices()
+        } catch {}
+    }
+
+    func forgetDevice(_ fingerprint: String) {
+        do {
+            try PairingManager.shared.forget(fingerprint)
+            connectionManager.disconnect(fingerprint: fingerprint)
+            if connectedFingerprint == fingerprint {
+                connectedFingerprint = nil
+                connectedDeviceName = nil
+                clipboardSync.setConnectedDevice(nil)
+                connectionStatus = "Disconnected"
+            }
+            refreshPairedDevices()
+        } catch {}
+    }
+
+    private func refreshPairedDevices() {
+        pairedDevices = PairingManager.shared.pairedDevices
+        pairedDeviceName = pairedDevices.first?.name
     }
 }
 
-struct loomMenuView: View {
-    @StateObject private var model: loomViewModel
-    @StateObject private var discovery: DiscoveryService
+private final class MenuPresentationState: ObservableObject {
+    @Published var showDevices = false
+    @Published var pairAfterDevices = false
+}
 
-    init() {
-        let vm = loomViewModel()
-        _model = StateObject(wrappedValue: vm)
-        _discovery = StateObject(wrappedValue: DiscoveryService(connectionManager: vm.connectionManager))
+private final class ActionRowPresentationState: ObservableObject {
+    @Published var hovered = false
+}
+
+private final class DeviceRowPresentationState: ObservableObject {
+    @Published var renameOpen = false
+    @Published var name = ""
+    @Published var forgetOpen = false
+}
+
+private final class ClipboardHistoryPresentationState: ObservableObject {
+    @Published var confirmClear = false
+}
+
+private final class HistoryRowPresentationState: ObservableObject {
+    @Published var copied = false
+}
+
+private enum LoomPalette {
+    static let background = Color(red: 16.0/255.0, green: 16.0/255.0, blue: 16.0/255.0)
+    static let surface = Color(red: 25.0/255.0, green: 25.0/255.0, blue: 25.0/255.0)
+    static let elevated = Color(red: 40.0/255.0, green: 40.0/255.0, blue: 40.0/255.0)
+    static let border = Color(red: 52.0/255.0, green: 52.0/255.0, blue: 52.0/255.0)
+    static let foreground = Color(red: 245.0/255.0, green: 245.0/255.0, blue: 245.0/255.0)
+    static let muted = Color(red: 163.0/255.0, green: 163.0/255.0, blue: 163.0/255.0)
+}
+
+private struct LoomCard: ViewModifier {
+    var radius: CGFloat = 13
+
+    func body(content: Content) -> some View {
+        content
+            .background(LoomPalette.surface, in: RoundedRectangle(cornerRadius: radius))
+            .overlay(RoundedRectangle(cornerRadius: radius).strokeBorder(LoomPalette.border, lineWidth: 1))
     }
+}
 
-    private let background = Color(
-        red: 0.063,
-        green: 0.063,
-        blue: 0.063
-    )
+private struct LoomPrimaryButton: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
 
-    private let surface = Color(
-        red: 0.11,
-        green: 0.11,
-        blue: 0.11
-    )
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(enabled ? LoomPalette.background : LoomPalette.muted)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity)
+            .background(enabled ? LoomPalette.foreground.opacity(configuration.isPressed ? 0.8 : 1) : LoomPalette.elevated,
+                        in: RoundedRectangle(cornerRadius: 9))
+    }
+}
+
+private struct LoomQuietButton: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(enabled ? LoomPalette.foreground : LoomPalette.muted)
+            .padding(7)
+            .background(configuration.isPressed ? LoomPalette.elevated : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 7))
+            .contentShape(Rectangle())
+    }
+}
+
+private struct Tile: View {
+    let icon: String
+    var size: CGFloat = 34
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        Image(systemName: icon)
+            .font(.system(size: size > 40 ? 22 : 15, weight: .medium))
+            .foregroundStyle(LoomPalette.foreground)
+            .frame(width: size, height: size)
+            .background(LoomPalette.elevated, in: RoundedRectangle(cornerRadius: size > 40 ? 12 : 9))
+            .accessibilityHidden(true)
+    }
+}
+
+private struct StatusPill: View {
+    let title: String
+    let active: Bool
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle().fill(active ? LoomPalette.foreground : LoomPalette.muted)
+                .frame(width: 5, height: 5)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(active ? LoomPalette.foreground : LoomPalette.muted)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(LoomPalette.elevated, in: Capsule())
+    }
+}
+
+private struct SectionLabel: View {
+    let title: String
+    var body: some View {
+        Text(title)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(LoomPalette.muted)
+    }
+}
+
+private struct LoomSwitchStyle: ToggleStyle {
+    let title: String
+
+    func makeBody(configuration: Configuration) -> some View {
+        Button {
+            configuration.isOn.toggle()
+        } label: {
+            ZStack(alignment: configuration.isOn ? .trailing : .leading) {
+                Capsule().fill(configuration.isOn ? LoomPalette.foreground : LoomPalette.elevated)
+                    .overlay(Capsule().strokeBorder(configuration.isOn ? LoomPalette.foreground : LoomPalette.muted.opacity(0.4), lineWidth: 1))
+                Circle().fill(configuration.isOn ? LoomPalette.background : LoomPalette.muted)
+                    .frame(width: 15, height: 15)
+                    .padding(3)
+            }
+            .frame(width: 37, height: 21)
+            .animation(.easeInOut(duration: 0.16), value: configuration.isOn)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(title))
+        .accessibilityValue(Text(configuration.isOn ? "On" : "Off"))
+        .accessibilityAddTraits(configuration.isOn ? .isSelected : [])
+    }
+}
+
+@MainActor
+struct LoomMenuView: View {
+    @StateObject private var ui = MenuPresentationState()
+    @ObservedObject var model: LoomViewModel
+    @ObservedObject private var discovery: DiscoveryService
+
+    init(model: LoomViewModel) {
+        self.model = model
+        _discovery = ObservedObject(wrappedValue: model.discovery)
+    }
+
+    private var active: Bool { model.connectedDeviceName != nil }
+    private var activeName: String {
+        model.pairedDevices.first(where: { $0.fingerprint == model.connectedFingerprint })?.name
+            ?? model.connectedDeviceName ?? model.pairedDeviceName ?? "Android"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 15) {
             header
             connectionCard
-            features
-
-            Divider()
-
-            menuActions
-
-            Divider()
-
-            footer
-        }
-        .padding(20)
-        .frame(width: 340)
-        .background(background)
-        .preferredColorScheme(.dark)
-        .onAppear {
-            discovery.start()
-            model.clipboardSync.start()
-
-            // Route incoming clipboard messages from peers to the local sync manager.
-            model.connectionManager.onClipboardReceived = { [weak model] text in
-                model?.clipboardSync.onIncomingClipboard(text: text)
-            }
-
-            // Display incoming notifications from peers as local macOS notifications.
-            model.connectionManager.onNotificationReceived = { [weak model] message in
-                Task { @MainActor in
-                    await LoomNotificationCenter.shared.deliver(message)
+            VStack(alignment: .leading, spacing: 7) {
+                SectionLabel(title: "Features")
+                VStack(spacing: 0) {
+                    FeatureToggle(title: "clip.", icon: "clipboard", isOn: model.clipboardEnabled,
+                                  onToggle: { model.clipboardEnabled = $0 }, description: "Clipboard synchronization")
+                    Divider().overlay(LoomPalette.border).padding(.horizontal, 12)
+                    FeatureToggle(title: "notify.", icon: "bell", isOn: model.notificationEnabled,
+                                  onToggle: { model.setNotificationEnabled($0) }, description: "Notification mirroring")
+                }
+                .modifier(LoomCard())
+                if !model.notificationPermissionMessage.isEmpty {
+                    Text(model.notificationPermissionMessage)
+                        .font(.system(size: 11)).foregroundStyle(LoomPalette.muted)
                 }
             }
+            VStack(spacing: 0) {
+                ActionRow(title: "Clipboard history", icon: "clock.arrow.circlepath") { model.showClipboardHistory = true }
+                Divider().overlay(LoomPalette.border).padding(.horizontal, 12)
+                ActionRow(title: "Devices", icon: "iphone") { ui.showDevices = true }
+            }
+            .modifier(LoomCard())
+            footer
         }
-        .popover(isPresented: $model.showPairing) {
-            pairingView
+        .padding(16)
+        .frame(width: 342)
+        .background(LoomPalette.background)
+        .preferredColorScheme(.dark)
+        .sheet(isPresented: $model.showPairing) {
+            PairingView(onDismiss: { model.showPairing = false }, model: model)
+        }
+        .sheet(isPresented: $model.showClipboardHistory) {
+            ClipboardHistoryView(model: model, onDismiss: { model.showClipboardHistory = false })
+        }
+        .sheet(isPresented: $model.showSettings) {
+            SettingsView(model: model, onDismiss: { model.showSettings = false })
+        }
+        .sheet(isPresented: $ui.showDevices, onDismiss: {
+            if ui.pairAfterDevices {
+                ui.pairAfterDevices = false
+                model.showPairing = true
+            }
+        }) {
+            DevicesView(model: model, onDismiss: { ui.showDevices = false }, onPair: {
+                ui.pairAfterDevices = true
+                ui.showDevices = false
+            })
         }
     }
 
     private var header: some View {
-        HStack {
+        HStack(alignment: .center) {
             VStack(alignment: .leading, spacing: 3) {
-                Text("loom.")
-                    .font(.system(size: 36, weight: .bold))
-                    .tracking(-2)
-                
-                Text("your devices, in sync.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+                Text("loom.").font(.system(size: 34, weight: .bold)).tracking(-2)
+                    .foregroundStyle(LoomPalette.foreground)
+                Text("your devices, in sync.").font(.system(size: 11)).foregroundStyle(LoomPalette.muted)
             }
-
             Spacer()
-
-            Image(systemName: "link")
-                .font(.system(size: 24))
-                .foregroundStyle(.secondary)
+            Button { model.showSettings = true } label: {
+                Image(systemName: "gearshape").font(.system(size: 16))
+            }
+            .buttonStyle(LoomQuietButton())
+            .help("Settings")
+            .accessibilityLabel("Settings")
         }
     }
 
     private var connectionCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 12) {
-                Image(systemName: "iphone")
-                    .font(.system(size: 26))
-                    .frame(width: 42, height: 42)
-                    .background(
-                        Color.white.opacity(0.06),
-                        in: RoundedRectangle(cornerRadius: 10)
-                    )
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("No device connected")
-                        .font(.system(size: 14, weight: .semibold))
-                    
-                    Text("Pair your Android device")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-
+        VStack(alignment: .leading, spacing: 13) {
+            HStack {
+                SectionLabel(title: "Connection")
                 Spacer()
+                StatusPill(title: active ? "Connected" : model.pairedDevices.isEmpty ? "Not paired" : "Offline", active: active)
             }
-
-            Button {
-                model.showPairing.toggle()
-            } label: {
-                HStack {
-                    Image(systemName: "plus")
-                    Text("Pair a device")
+            HStack(alignment: .top, spacing: 10) {
+                VStack(spacing: 7) {
+                    Tile(icon: "laptopcomputer", size: 50)
+                    Text("This Mac").font(.system(size: 11)).foregroundStyle(LoomPalette.muted)
                 }
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.black)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 11)
-                .background(
-                    Color.white,
-                    in: RoundedRectangle(cornerRadius: 9)
-                )
+                HStack(spacing: 5) {
+                    Rectangle().fill(LoomPalette.border).frame(height: 1)
+                    Image(systemName: "link").font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(active ? LoomPalette.foreground : LoomPalette.muted)
+                        .accessibilityHidden(true)
+                    Rectangle().fill(LoomPalette.border).frame(height: 1)
+                }
+                .frame(maxWidth: 72)
+                .frame(height: 50)
+                VStack(spacing: 7) {
+                    Tile(icon: "iphone", size: 50)
+                    Text(activeName).font(.system(size: 11)).foregroundStyle(active ? LoomPalette.foreground : LoomPalette.muted)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.plain)
+            if !active {
+                Text(model.pairedDevices.isEmpty ? "Pair your Android to get started." : "Make sure both devices are on the same network.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(LoomPalette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button {
+                    model.showPairing = true
+                } label: {
+                    Label("Pair a device", systemImage: "plus")
+                }
+                .buttonStyle(LoomPrimaryButton())
+            }
         }
-        .padding(14)
-        .background(
-            surface,
-            in: RoundedRectangle(cornerRadius: 14)
-        )
-    }
-
-    private var features: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("FEATURES")
-                .font(.system(size: 10, weight: .semibold))
-                .tracking(2)
-                .foregroundStyle(.secondary)
-
-            FeatureRow(
-                title: "Clip",
-                subtitle: "Clipboard synchronization",
-                icon: "clipboard"
-            )
-
-            FeatureRow(
-                title: "Notify",
-                subtitle: "Notification mirroring",
-                icon: "bell"
-            )
-        }
-    }
-
-    private var menuActions: some View {
-        VStack(spacing: 4) {
-            actionRow(
-                title: "Clipboard history",
-                icon: "clock.arrow.circlepath"
-            )
-            
-            actionRow(
-                title: "Manage devices",
-                icon: "desktopcomputer.and.iphone"
-            )
-
-            actionRow(
-                title: "Settings",
-                icon: "gearshape"
-            )
-        }
-    }
-
-    private func actionRow(
-        title: String,
-        icon: String
-    ) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: icon)
-                .frame(width: 20)
-
-            Text(title)
-                .font(.system(size: 13))
-
-            Spacer()
-
-            Image(systemName: "chevron.right")
-                .font(.system(size: 9))            
-        }
-        .foregroundStyle(.secondary)
-        .padding(.vertical, 8)
-        .padding(.horizontal, 4)
+        .padding(13)
+        .modifier(LoomCard())
     }
 
     private var footer: some View {
-        HStack {
-            Circle()
-                .fill(Color.gray)
-                .frame(width: 6, height: 6)
-            
-            Text(discovery.status)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-
+        HStack(spacing: 7) {
+            Circle().fill(LoomPalette.muted).frame(width: 5, height: 5).accessibilityHidden(true)
+            Text(discovery.status).font(.system(size: 10)).foregroundStyle(LoomPalette.muted)
             Spacer()
-
-            Button {
-                NSApplication.shared.terminate(nil)
-            } label: {
-                Image(systemName: "power")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
+            Button { NSApplication.shared.terminate(nil) } label: {
+                Label("Quit", systemImage: "power").font(.system(size: 11))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(LoomQuietButton())
             .help("Quit loom")
         }
     }
-
-    private var pairingView: some View {
-        PairingView(
-            onDismiss: { model.showPairing = false },
-            connectionManager: model.connectionManager,
-            clipboardSync: model.clipboardSync
-        )
-    }
 }
 
-/// Observable state for `PairingView`, used instead of `@State` because the
-/// SwiftUI `@State` macro is unavailable in this Command Line Tools environment.
-final class PairingViewState: ObservableObject {
-    @Published var peerAddress = ""
-    @Published var peerFingerprint = ""
-    @Published var isPairing = false
-    @Published var pairingMessage = ""
-    @Published var pairingError = false
-    @Published var showingConfirm = false
-    @Published var confirmDeviceName = ""
-    @Published var confirmPeerFingerprint = ""
-    @Published var confirmPeerAddress = ""
-    @Published var pairingSessionId: UUID? = nil
-}
-
-/// Full pairing UI for macOS. Shows the local fingerprint, collects the peer's
-/// fingerprint and address, initiates a narrow mutual-TLS pairing handshake, and
-/// presents an out-of-band confirmation step before pinning the peer's trust.
-private struct PairingView: View {
-    let onDismiss: () -> Void
-    let connectionManager: ConnectionManager
-    let clipboardSync: ClipboardSyncManager
-
-    @StateObject private var viewModel = PairingViewState()
-
-    var body: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "antenna.radiowaves.left.and.right")
-                .font(.system(size: 30))
-
-            Text("Pair a device")
-                .font(.headline)
-
-            // MARK: Local fingerprint
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Your fingerprint")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                Text(DeviceIdentity.shared.localFingerprint)
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.primary)
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
-            }
-
-            // MARK: Peer fingerprint input
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Peer's fingerprint (from their device)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                TextField("SHA-256 fingerprint", text: $viewModel.peerFingerprint)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11, design: .monospaced))
-            }
-
-            // MARK: Peer address input
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Peer address (host:port)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                TextField("e.g. 192.168.1.42:8080", text: $viewModel.peerAddress)
-                    .textFieldStyle(.roundedBorder)
-            }
-
-            // MARK: Status message
-            if !viewModel.pairingMessage.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: viewModel.pairingError ? "xmark.circle.fill" : "checkmark.circle.fill")
-                        .foregroundStyle(viewModel.pairingError ? .red : .green)
-                        .font(.caption)
-                    Text(viewModel.pairingMessage)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            // MARK: Pair button
-            Button {
-                Task {
-                    await pair()
-                }
-            } label: {
-                if viewModel.isPairing {
-                    ProgressView()
-                } else {
-                    Text("Pair")
-                }
-            }
-            .disabled(viewModel.isPairing || viewModel.peerAddress.isEmpty || viewModel.peerFingerprint.isEmpty)
-            .buttonStyle(.plain)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
-            .background(
-                Color.white.opacity(viewModel.isPairing || viewModel.peerAddress.isEmpty || viewModel.peerFingerprint.isEmpty ? 0.06 : 0.18),
-                in: RoundedRectangle(cornerRadius: 8)
-            )
-            .foregroundStyle(viewModel.isPairing || viewModel.peerAddress.isEmpty || viewModel.peerFingerprint.isEmpty ? .secondary : .primary)
-
-            Divider()
-
-            // MARK: Confirmation step
-            if viewModel.showingConfirm {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Confirm pairing")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-
-                    Text("The fingerprint below matched the peer's certificate during the TLS handshake. Confirm to trust this device?")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Device: \(viewModel.confirmDeviceName)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text(viewModel.confirmPeerFingerprint)
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.primary)
-                            .padding(6)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
-                    }
-
-                    HStack(spacing: 10) {
-                        Button("Cancel") {
-                            viewModel.showingConfirm = false
-                            viewModel.pairingMessage = ""
-                            viewModel.pairingError = false
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.secondary)
-
-                        Button("Confirm") {
-                            Task {
-                                await confirmPairing()
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.green)
-                    }
-                }
-                .padding(10)
-                .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
-            }
-
-            Divider()
-
-            // MARK: Paired devices
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Paired devices")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                if PairingManager.shared.pairedDevices.isEmpty {
-                    Text("No paired devices")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(PairingManager.shared.pairedDevices, id: \.fingerprint) { device in
-                        HStack(spacing: 8) {
-                            Text(DeviceIdentity.formatFingerprint(device.fingerprint))
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text(device.name)
-                                .font(.caption)
-                                .foregroundStyle(.primary)
-                            Button("Revoke") {
-                                try? PairingManager.shared.forget(device.fingerprint)
-                            }
-                            .buttonStyle(.plain)
-                            .font(.caption2)
-                            .foregroundStyle(.red)
-                        }
-                        .padding(6)
-                        .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
-                    }
-                }
-            }
-
-            Button("Close") {
-                onDismiss()
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-        }
-        .padding(20)
-        .frame(width: 320)
-    }
-
-    // MARK: - Actions
-
-    private func pair() async {
-        viewModel.isPairing = true
-        viewModel.pairingMessage = ""
-        viewModel.pairingError = false
-
-        let parts = viewModel.peerAddress.split(separator: ":")
-        guard parts.count == 2, let port = UInt16(parts[1]) else {
-            viewModel.pairingMessage = "Invalid address format. Use host:port"
-            viewModel.pairingError = true
-            viewModel.isPairing = false
-            return
-        }
-
-        let host = String(parts[0])
-        let normalizedFp: String
-        do {
-            normalizedFp = try DeviceIdentity.normalizeFingerprint(viewModel.peerFingerprint)
-        } catch {
-            viewModel.pairingMessage = "Invalid fingerprint (expect 64 hex chars)"
-            viewModel.pairingError = true
-            viewModel.isPairing = false
-            return
-        }
-
-        // Create a pairing session so the OOB confirmation step can pin trust.
-        let session = PairingManager.shared.beginPairing(
-            peerName: "Peer (\(host))",
-            peerAddress: viewModel.peerAddress
-        )
-
-        let success = await connectionManager.pair(
-            host: host,
-            port: port,
-            expectedPeerFingerprint: normalizedFp
-        )
-
-        await MainActor.run {
-            if success {
-                // TLS handshake already verified the fingerprint; record it as observed.
-                try? PairingManager.shared.observePeerFingerprint(
-                    sessionId: session.id,
-                    fingerprint: normalizedFp
-                )
-                viewModel.pairingSessionId = session.id
-                viewModel.confirmDeviceName = "Peer (\(host))"
-                viewModel.confirmPeerFingerprint = normalizedFp
-                viewModel.confirmPeerAddress = viewModel.peerAddress
-                viewModel.showingConfirm = true
-            } else {
-                viewModel.pairingMessage = "Pairing failed — check address and fingerprint"
-                viewModel.pairingError = true
-            }
-            viewModel.isPairing = false
-        }
-    }
-
-    private func confirmPairing() async {
-        guard let sessionId = viewModel.pairingSessionId else {
-            viewModel.pairingMessage = "Pairing session lost"
-            viewModel.pairingError = true
-            viewModel.showingConfirm = false
-            return
-        }
-
-        do {
-            try PairingManager.shared.confirm(
-                sessionId: sessionId,
-                peerFingerprint: viewModel.confirmPeerFingerprint
-            )
-        } catch {
-            viewModel.pairingMessage = "Confirm failed: \(error.localizedDescription)"
-            viewModel.pairingError = true
-            viewModel.showingConfirm = false
-            return
-        }
-
-        viewModel.showingConfirm = false
-        viewModel.pairingSessionId = nil
-
-        // Connect clipboard sync to the paired device so clipboard messages
-        // can be sent to and received from this peer.
-        let parts = viewModel.confirmPeerAddress.split(separator: ":")
-        if parts.count == 2, let port = UInt16(parts[1]) {
-            let device = Device(
-                name: viewModel.confirmDeviceName,
-                addresses: [String(parts[0])],
-                port: port
-            )
-            clipboardSync.setConnectedDevice(device)
-        }
-
-        viewModel.pairingMessage = "Paired with \(viewModel.confirmDeviceName)"
-        viewModel.pairingError = false
-        viewModel.peerAddress = ""
-        viewModel.peerFingerprint = ""
-        viewModel.confirmPeerAddress = ""
-    }
-}
-
-struct FeatureRow: View {
+private struct FeatureToggle: View {
     let title: String
-    let subtitle: String
     let icon: String
+    let isOn: Bool
+    let onToggle: (Bool) -> Void
+    let description: String
 
     var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: icon)
-                .font(.system(size: 17))
-                .frame(width: 38, height: 38)
-                .background(
-                    Color.white.opacity(0.06),
-                    in: RoundedRectangle(cornerRadius: 9)
-                )
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
-                        .font(.system(size: 14, weight: .semibold))
-
-                    Text(subtitle)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer()
-
-                Toggle("", isOn: .constant(false))
-                    .toggleStyle(.switch)
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .disabled(true)
+        HStack(spacing: 10) {
+            Tile(icon: icon)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.system(size: 14, weight: .semibold)).foregroundStyle(LoomPalette.foreground)
+                Text(description).font(.system(size: 11)).foregroundStyle(LoomPalette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 6)
+            Toggle(title, isOn: Binding(get: { isOn }, set: onToggle))
+                .toggleStyle(LoomSwitchStyle(title: title))
+                .labelsHidden()
+                .help(description)
         }
-        .padding(12)
-        .background(
-            Color.white.opacity(0.045),
-            in: RoundedRectangle(cornerRadius: 12)
-        )
+        .padding(11)
+    }
+}
+
+private struct ActionRow: View {
+    @StateObject private var ui = ActionRowPresentationState()
+    let title: String
+    let icon: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: icon).font(.system(size: 15)).frame(width: 23)
+                Text(title).font(.system(size: 12, weight: .medium))
+                Spacer()
+                Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(LoomPalette.muted)
+            }
+            .foregroundStyle(LoomPalette.foreground)
+            .padding(12)
+            .background(ui.hovered ? LoomPalette.elevated : Color.clear, in: RoundedRectangle(cornerRadius: 9))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { ui.hovered = $0 }
+    }
+}
+
+private struct SheetHeader: View {
+    let title: String
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack {
+            Text(title).font(.system(size: 20, weight: .semibold)).tracking(-0.6)
+                .foregroundStyle(LoomPalette.foreground)
+            Spacer()
+            Button("Done", action: onDismiss)
+                .font(.system(size: 12, weight: .medium))
+                .buttonStyle(LoomQuietButton())
+                .keyboardShortcut(.cancelAction)
+        }
+    }
+}
+
+private struct EmptyState: View {
+    let icon: String
+    let title: String
+    let description: String
+    var body: some View {
+        VStack(spacing: 9) {
+            Tile(icon: icon, size: 48)
+            Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(LoomPalette.foreground)
+            Text(description).font(.system(size: 11)).foregroundStyle(LoomPalette.muted)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(20)
+    }
+}
+
+@MainActor
+struct PairingView: View {
+    let onDismiss: () -> Void
+    @ObservedObject var model: LoomViewModel
+    @ObservedObject private var discovery: DiscoveryService
+
+    init(onDismiss: @escaping () -> Void, model: LoomViewModel) {
+        self.onDismiss = onDismiss
+        self.model = model
+        _discovery = ObservedObject(wrappedValue: model.discovery)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            SheetHeader(title: "Pair a device", onDismiss: onDismiss)
+            HStack(spacing: 11) {
+                Tile(icon: "laptopcomputer", size: 47)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(Host.current().localizedName ?? "Mac").font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(LoomPalette.foreground)
+                    StatusPill(title: discovery.status, active: discovery.status == "Discoverable")
+                }
+                Spacer()
+            }
+            .padding(12)
+            .modifier(LoomCard())
+            Text("Open loom on Android, tap Pair a device, select this Mac and accept the request here.")
+                .font(.system(size: 12)).foregroundStyle(LoomPalette.muted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(17)
+        .frame(width: 323)
+        .background(LoomPalette.background)
+        .preferredColorScheme(.dark)
+    }
+}
+
+private struct DevicesView: View {
+    @ObservedObject var model: LoomViewModel
+    let onDismiss: () -> Void
+    let onPair: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            SheetHeader(title: "Devices", onDismiss: onDismiss)
+            if model.pairedDevices.isEmpty {
+                EmptyState(icon: "iphone", title: "No paired devices", description: "Pair your Android to begin syncing.")
+                    .modifier(LoomCard())
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(model.pairedDevices, id: \.fingerprint) { device in
+                            DeviceRow(device: device, connected: model.connectedFingerprint == device.fingerprint,
+                                      onRename: { model.renameDevice(device.fingerprint, name: $0) },
+                                      onForget: { model.forgetDevice(device.fingerprint) })
+                        }
+                    }
+                }
+                .frame(height: CGFloat(min(model.pairedDevices.count, 4)) * 68)
+            }
+            if model.connectedDeviceName == nil {
+                Button(action: onPair) { Label("Pair a device", systemImage: "plus") }
+                    .buttonStyle(LoomPrimaryButton())
+            }
+        }
+        .padding(17)
+        .frame(width: 323)
+        .background(LoomPalette.background)
+    }
+}
+
+private struct DeviceRow: View {
+    @StateObject private var ui = DeviceRowPresentationState()
+    let device: PairedDevice
+    let connected: Bool
+    let onRename: (String) -> Void
+    let onForget: () -> Void
+
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Tile(icon: "iphone")
+            VStack(alignment: .leading, spacing: 4) {
+                Text(device.name).font(.system(size: 13, weight: .semibold)).foregroundStyle(LoomPalette.foreground)
+                    .lineLimit(1)
+                StatusPill(title: connected ? "Connected" : "Offline", active: connected)
+            }
+            Spacer()
+            Menu {
+                Button("Rename") { ui.name = device.name; ui.renameOpen = true }
+                Button("Forget", role: .destructive) { ui.forgetOpen = true }
+            } label: {
+                Image(systemName: "ellipsis").font(.system(size: 14, weight: .semibold))
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("Actions for \(device.name)")
+        }
+        .padding(10)
+        .modifier(LoomCard(radius: 10))
+        .sheet(isPresented: $ui.renameOpen) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Rename device").font(.system(size: 18, weight: .semibold))
+                TextField("Device name", text: $ui.name).textFieldStyle(.roundedBorder)
+                HStack {
+                    Button("Cancel") { ui.renameOpen = false }
+                        .buttonStyle(LoomQuietButton()).keyboardShortcut(.cancelAction)
+                    Spacer()
+                    Button("Save") {
+                        onRename(ui.name.trimmingCharacters(in: .whitespacesAndNewlines))
+                        ui.renameOpen = false
+                    }
+                    .buttonStyle(LoomPrimaryButton())
+                    .disabled(ui.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .keyboardShortcut(.defaultAction)
+                }
+            }
+            .padding(17)
+            .frame(width: 265)
+            .background(LoomPalette.background)
+        }
+        .alert("Forget \(device.name)?", isPresented: $ui.forgetOpen) {
+            Button("Cancel", role: .cancel) {}
+            Button("Forget", role: .destructive, action: onForget)
+        } message: {
+            Text("You will need to pair this device again to sync.")
+        }
+    }
+}
+
+private struct ClipboardHistoryView: View {
+    @StateObject private var ui = ClipboardHistoryPresentationState()
+    @ObservedObject var model: LoomViewModel
+    let onDismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            SheetHeader(title: "Clipboard history", onDismiss: onDismiss)
+            FeatureToggle(title: "Remember copied items", icon: "clock.arrow.circlepath", isOn: model.historyEnabled,
+                          onToggle: { enabled in model.historyEnabled = enabled; ClipboardHistoryManager.shared.isEnabled = enabled },
+                          description: "Save clipboard text locally")
+                .modifier(LoomCard())
+            if model.historyEnabled && !model.historyItems.isEmpty {
+                HStack {
+                    SectionLabel(title: "\(model.historyItems.count) saved items")
+                    Spacer()
+                    Button("Clear all") { ui.confirmClear = true }
+                        .font(.system(size: 11))
+                        .buttonStyle(LoomQuietButton())
+                }
+                ScrollView {
+                    LazyVStack(spacing: 7) {
+                        ForEach(model.historyItems) { item in HistoryRow(item: item) }
+                    }
+                }
+                .frame(height: 280)
+            } else {
+                EmptyState(icon: "clipboard", title: model.historyEnabled ? "No copied items yet" : "History is off",
+                           description: model.historyEnabled ? "Copied text will appear here." : "Enable history to remember new clipboard items.")
+                    .modifier(LoomCard())
+                if !model.historyEnabled && !model.historyItems.isEmpty {
+                    Button("Clear saved history") { ui.confirmClear = true }
+                        .buttonStyle(LoomQuietButton()).font(.system(size: 11))
+                }
+            }
+        }
+        .padding(17)
+        .frame(width: 323)
+        .background(LoomPalette.background)
+        .onAppear { model.refreshClipboardHistory() }
+        .onReceive(NotificationCenter.default.publisher(for: ClipboardHistoryManager.changed).receive(on: RunLoop.main)) { _ in
+            model.refreshClipboardHistory()
+        }
+        .alert("Clear clipboard history?", isPresented: $ui.confirmClear) {
+            Button("Cancel", role: .cancel) {}
+            Button("Clear", role: .destructive) { ClipboardHistoryManager.shared.clearAll() }
+        } message: {
+            Text("All saved items on this Mac will be deleted.")
+        }
+    }
+}
+
+private struct HistoryRow: View {
+    @StateObject private var ui = HistoryRowPresentationState()
+    let item: ClipboardItem
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(item.text).font(.system(size: 12)).foregroundStyle(LoomPalette.foreground)
+                .lineLimit(3).frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 3) {
+                Text(item.timestamp, format: .dateTime.month().day().hour().minute())
+                    .font(.system(size: 10)).foregroundStyle(LoomPalette.muted)
+                Spacer()
+                Button {
+                    ClipboardHistoryManager.shared.copy(item)
+                    ui.copied = true
+                } label: {
+                    Image(systemName: ui.copied ? "checkmark" : "doc.on.doc")
+                }
+                .buttonStyle(LoomQuietButton()).help(ui.copied ? "Copied" : "Copy").accessibilityLabel("Copy")
+                Button { ClipboardHistoryManager.shared.delete(item) } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(LoomQuietButton()).help("Delete").accessibilityLabel("Delete")
+            }
+        }
+        .padding(10)
+        .modifier(LoomCard(radius: 10))
+    }
+}
+
+private struct SettingsView: View {
+    @ObservedObject var model: LoomViewModel
+    let onDismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            SheetHeader(title: "Settings", onDismiss: onDismiss)
+            SectionLabel(title: "Synchronization")
+            VStack(spacing: 0) {
+                FeatureToggle(title: "clip.", icon: "clipboard", isOn: model.clipboardEnabled,
+                              onToggle: { model.clipboardEnabled = $0 }, description: "Clipboard synchronization")
+                Divider().overlay(LoomPalette.border).padding(.horizontal, 12)
+                FeatureToggle(title: "notify.", icon: "bell", isOn: model.notificationEnabled,
+                              onToggle: { model.setNotificationEnabled($0) }, description: "Notification mirroring")
+            }
+            .modifier(LoomCard())
+            if !model.notificationPermissionMessage.isEmpty {
+                Text(model.notificationPermissionMessage).font(.system(size: 11)).foregroundStyle(LoomPalette.muted)
+            }
+            Text("Clipboard and notifications sync with your connected, trusted device.")
+                .font(.system(size: 11)).foregroundStyle(LoomPalette.muted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(17)
+        .frame(width: 323)
+        .background(LoomPalette.background)
     }
 }

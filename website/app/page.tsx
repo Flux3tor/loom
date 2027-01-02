@@ -17,6 +17,7 @@ import {
 import { FaGithub as Github } from "react-icons/fa";
 
 import ScrollReveal from "./components/ScrollReveal";
+import ReleaseDownloads from "./components/ReleaseDownloads";
 
 const repository = "https://github.com/Flux3tor/loom";
 
@@ -37,19 +38,19 @@ const steps = [
   {
     title: "Install loom.",
     description:
-      "Get loom on your Android device and Mac. No account required.",
+      "Download the Android APK and set up loom on your Mac.",
     icon: Download,
   },
   {
     title: "Pair your devices.",
     description:
-      "Discover nearby devices and establish a trusted, encrypted connection.",
+      "On the same trusted local network, select your device and approve the pairing request.",
     icon: ShieldCheck,
   },
   {
     title: "Stay in sync.",
     description:
-      "Keep your clipboard and notifications connected across both devices.",
+      "Share clipboard text and see your Android notifications on your Mac.",
     icon: RefreshCw,
   },
 ];
@@ -66,14 +67,24 @@ const faqs = [
       "No. loom is designed around direct connections between your own devices, without requiring a cloud account.",
   },
   {
-    question: "Is loom available right now?",
+    question: "How do I download loom?",
     answer:
-      "loom is currently under development. You can follow its progress and explore the source code on GitHub.",
+      "Find the v1 packages in the download section or on GitHub Releases. The Mac preview is for testing and is not notarized.",
   },
   {
     question: "Which platforms does loom support?",
     answer:
-      "Development currently focuses on Android and macOS. Final system requirements will be published alongside the first release.",
+      "Android 8.0 or later and macOS 14 or later. The downloadable Mac preview is built for Apple Silicon. You can also build locally from source.",
+  },
+  {
+    question: "Why does clipboard sync stop when Android is in the background?",
+    answer:
+      "Android restricts background clipboard access. Select text in another app and choose Send to Mac from the selection menu, or open loom.",
+  },
+  {
+    question: "Can I mirror Mac notifications to Android?",
+    answer:
+      "Not in v1. notify. mirrors Android notifications to your Mac, and requires Android notification access.",
   },
   {
     question: "Can I contribute?",
@@ -142,6 +153,7 @@ export default function Home() {
 
         <nav>
           <a href="#features">Features</a>
+          <a href="#download">Download</a>
           <a href="#privacy">Privacy</a>
           <a href="#faq">FAQ</a>
 
@@ -162,7 +174,7 @@ export default function Home() {
           <div className="hero-intro">
             <div className="announcement">
               <span className="status-dot" />
-              Currently in development
+              loom v1
             </div>
 
             <h1>
@@ -178,14 +190,11 @@ export default function Home() {
 
             <div className="hero-actions">
               <a
-                href={repository}
-                target="_blank"
-                rel="noopener noreferrer"
+                href="#download"
                 className="button primary"
               >
-                <Github size={18} />
-                View on GitHub
-                <ArrowUpRight size={16} />
+                <Download size={18} />
+                Get loom
               </a>
 
               <a href="#features" className="button secondary">
@@ -252,9 +261,9 @@ export default function Home() {
               <h4>Copy here. Paste there.</h4>
 
               <p>
-                Seamlessly transfer your clipboard between
-                Android and macOS without sending yourself
-                messages or opening another app.
+                Share clipboard text between Android and macOS.
+                Use Send to Mac from the Android text-selection menu
+                when background clipboard access is restricted.
               </p>
             </article>
 
@@ -274,10 +283,6 @@ export default function Home() {
             </article>
           </div>
 
-          <p className="development-note">
-            Clipboard synchronization and notification mirroring
-            are currently under development.
-          </p>
         </section>
 
         <section
@@ -289,7 +294,7 @@ export default function Home() {
             <h2>Getting connected.</h2>
 
             <p>
-              The experience we&apos;re building, in three simple steps.
+              Get connected in three simple steps.
             </p>
           </div>
 
@@ -322,20 +327,23 @@ export default function Home() {
               <p>
                 Built around direct, encrypted connections between
                 your devices. No cloud account required.
+                Approve only devices you control on a trusted network.
               </p>
             </div>
 
             <a
-              href={repository}
+              href={`${repository}/blob/main/README.md#security-and-privacy`}
               target="_blank"
               rel="noopener noreferrer"
               className="button secondary"
             >
-              Explore source
+              Privacy details
               <ArrowUpRight size={16} />
             </a>
           </div>
         </section>
+
+        <ReleaseDownloads />
 
         <section
           className="section faq"
@@ -368,18 +376,15 @@ export default function Home() {
           <h2>Make your devices work together.</h2>
 
           <p>
-            Follow the development of loom on GitHub.
+            Get loom for Android and Mac, or explore the source on GitHub.
           </p>
 
           <a
-            href={repository}
-            target="_blank"
-            rel="noopener noreferrer"
+            href="#download"
             className="button primary"
           >
-            <Github size={18} />
-            View on GitHub
-            <ArrowUpRight size={16} />
+            <Download size={18} />
+            Get loom
           </a>
         </section>
       </main>
@@ -391,6 +396,7 @@ export default function Home() {
 
         <nav className="footer-links">
           <a href="#features">Features</a>
+          <a href="#download">Download</a>
           <a href="#how-it-works">How it works</a>
           <a href="#privacy">Privacy</a>
           <a href="#faq">FAQ</a>
